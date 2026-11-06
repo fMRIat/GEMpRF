@@ -56,6 +56,11 @@ def gem_gaussian_grid(radius=13.5, n_xy=51, sigmas=np.linspace(0.5, 5.0, 8)):
 def default_grid(model, radius=13.5, n_xy=51):
     if model == "gaussian_2d":
         return gem_gaussian_grid(radius, n_xy)
+    if model == "dog":
+        xy = np.linspace(-radius, radius, n_xy)
+        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_center": np.linspace(0.5, 5.0, 8),
+                         "sigma_surround": np.geomspace(1.0, 16.0, 16)},
+                        valid=lambda P: disc(radius)(P) & (P[:, 3] > P[:, 2]))
     if model == "gaussian_1d":
         # GEM's 1-D grid: num_horizontal_prfs positions over +-radius, |mu| < radius; the 2-D sigmas
         return GridSpec({"mu": np.linspace(-radius, radius, n_xy), "sigma": np.linspace(0.5, 5.0, 8)},
@@ -65,7 +70,7 @@ def default_grid(model, radius=13.5, n_xy=51):
 
 def inside(model, radius):
     """Predicate: pRF centre within ``radius`` (2-D: a disc, 1-D: an interval)."""
-    return disc(radius) if model == "gaussian_2d" else (lambda P: np.abs(P[:, 0]) < radius)
+    return (lambda P: np.abs(P[:, 0]) < radius) if model == "gaussian_1d" else disc(radius)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -114,6 +119,14 @@ def hard_cases(model, stim_radius=10.0):
             "aperture_edge": (np.array([[r * 0.95, 1.0], [-r, 1.0], [r * 1.15, 1.0]]), [[1.0]]),
             "large_sigma": (np.array([[0.0, 8.0], [3.0, 6.0]]), [[1.0]]),
         }
+    if model == "dog":
+        a = [[1.0, DOG_SURROUND_AMPLITUDE[1]]]                                      # strongest measured surround
+        return {
+            "no_surround": (np.array([[2.0, 1.0, 1.2, 4.0]]), [[1.0, 0.0]]),
+            "surround_close": (np.array([[2.0, 1.0, 1.5, 2.0]]), a),
+            "huge_surround": (np.array([[2.0, 1.0, 1.2, 14.0]]), a),
+            "aperture_edge": (np.array([[r * 0.85, 0.0, 1.0, 3.0], [0.0, -r * 0.9, 1.5, 4.0]]), a),
+        }
     if model != "gaussian_2d":
         raise KeyError(model)
     edge = np.array([[r * 0.95, 0.0], [0.0, -r], [r * 0.75, r * 0.75], [r * 1.15, 0.0]])
@@ -124,8 +137,29 @@ def hard_cases(model, stim_radius=10.0):
     }
 
 
-def default_amplitudes(model):
-    return [1.0]
+# Measured DoG pRFs, Zuiderbaan, Harvey & Dumoulin 2012 (J Vis 12(3):10, Figs. 6-7: V1-V3 at 1.5-6 deg
+# eccentricity), converted to this model (peak-1 Gaussians, as theirs): centre sigma 1.05-2.3 deg, surround peak
+# amplitude 3-8% of the centre's; the surround sigma is >= ~12x the centre but not determined by their data, so it
+# is capped at mrVista's largest grid ratio, 10 (rmDefineParameters.m: sigma2/sigma1 in 1 ... 3.16, 5, 10).
+DOG_CENTER_SIGMA = (1.0, 2.5)
+DOG_SIGMA_RATIO = (5.0, 10.0)
+DOG_SURROUND_AMPLITUDE = (0.03, 0.08)
+
+
+def plausible(model):
+    """Predicate restricting truths to measured pRFs (None: no restriction)."""
+    if model != "dog":
+        return None
+    (c0, c1), (r0, r1) = DOG_CENTER_SIGMA, DOG_SIGMA_RATIO
+    return lambda P: (P[:, 2] >= c0) & (P[:, 2] <= c1) & (P[:, 3] >= r0 * P[:, 2]) & (P[:, 3] <= r1 * P[:, 2])
+
+
+def amplitudes(model, params, rng):
+    """(n, k) truth amplitudes: 1 for a Gaussian; for the DoG centre 1 and a measured surround amplitude."""
+    params = np.atleast_2d(params)
+    if model == "dog":
+        return np.c_[np.ones(len(params)), rng.uniform(*DOG_SURROUND_AMPLITUDE, len(params))]
+    return np.ones((len(params), 1))
 
 
 # --------------------------------------------------------------------------------------------------

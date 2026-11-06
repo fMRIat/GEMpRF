@@ -17,8 +17,9 @@ test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
   orthonormalised by QR. GEM projects them out of model signals and data.
 
 Models (parameter names follow prfmodel): ``gaussian_2d`` (mu_x, mu_y, sigma) and ``gaussian_1d``
-(mu, sigma; a Gaussian along x on a one-row stimulus), each with a linear ``amplitude``. Further models
-(elliptical, DoG, CSS, DN) existed in commit ab190d1 and are re-added with the step that implements them.
+(mu, sigma; a Gaussian along x on a one-row stimulus), each with a linear ``amplitude``, and ``dog``
+(mu_x, mu_y, sigma_center, sigma_surround): amplitude_center * centre - amplitude_surround * surround, both peak-1
+Gaussians, so a positive amplitude_surround is a suppressive surround.
 """
 from dataclasses import dataclass, field
 
@@ -26,7 +27,8 @@ import numpy as np
 from scipy import special
 
 MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
-          "gaussian_1d": (("mu", "sigma"), ("amplitude",))}
+          "gaussian_1d": (("mu", "sigma"), ("amplitude",)),
+          "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround"))}
 
 
 def parameter_names(model):
@@ -168,8 +170,12 @@ def as_2d_params(model, params):
 
 
 def predict(model, params, amplitudes, stim: RefStimulus):
-    """(n, T) prediction = amplitude * signal (no baseline, no nuisance)."""
+    """(n, T) prediction (no baseline, no nuisance)."""
     amplitudes = np.atleast_2d(np.asarray(amplitudes, dtype=np.float64))
+    if model == "dog":
+        params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+        return (amplitudes[:, :1] * bold_signals(params[:, [0, 1, 2]], stim)
+                - amplitudes[:, 1:2] * bold_signals(params[:, [0, 1, 3]], stim))
     return amplitudes[:, :1] * bold_signals(as_2d_params(model, params), stim)
 
 
@@ -246,3 +252,20 @@ def best_linear_fit(params, y, stim: RefStimulus, nDCT=1):
     beta = (s @ yp) / (s @ s)
     resid = yp - beta * s
     return beta, 1.0 - resid @ resid / (yp @ yp)
+
+
+def unit_signals(params, stim: RefStimulus, nDCT=1):
+    """GEM's s' (n, T) for (n, 3) Gaussian parameters, and ds'/d(x, y, sigma) (3, n, T): nuisance-projected,
+    unit-norm signals and their analytic derivatives (the HRF is applied to the stimulus first, as in GEM)."""
+    params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    x, y = stim.pixel_coordinates()
+    S = sample_frames(convolve_causal(stim.flat_frames(), hrf_curve(stim)), stim)
+    Q = dct_basis(S.shape[1], nDCT)
+    mx, my, s = (params[:, k][:, None] for k in range(3))
+    dx, dy = x[None] - mx, y[None] - my
+    w = np.exp(-(dx ** 2 + dy ** 2) / (2 * s ** 2))
+    raw = project_out(w @ S, Q)
+    norm = np.linalg.norm(raw, axis=1, keepdims=True)
+    sp = raw / norm
+    d = np.stack([project_out(g @ S, Q) for g in (w * dx / s ** 2, w * dy / s ** 2, w * (dx ** 2 + dy ** 2) / s ** 3)])
+    return sp, d / norm[None] - sp[None] * np.sum(d * sp[None], axis=2, keepdims=True) / norm[None]

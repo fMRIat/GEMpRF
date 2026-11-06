@@ -37,7 +37,7 @@ STIM_3N2 = os.path.join(REPO_GEM_DIR, "tests", "testdata", "simulated", "3n2", "
 CONFIG_TEMPLATE = os.path.join(REPO_GEM_DIR, "configs", "analysis_configs", "analysis_config.xml")
 
 #: reference model name -> GEM <pRF_model><model> value, for models GEM can fit today
-GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian"}
+GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog"}
 
 #: (set, CNR, noise) combinations per suite; n vertices per set
 SUITES = {
@@ -74,14 +74,16 @@ def truth_sets(model, suite, grid, rng, stim_radius):
     sets = {}
     # centres inside the stimulus; half the truths with the whole pRF inside (interior, well identified),
     # half reaching over the aperture edge (position/size trade-off) -- scored separately by evaluate
-    inside = sc.inside(model, stim_radius * 0.95)
+    # DoG: only measured centre/surround configurations (scenarios.plausible)
+    centre, plausible = sc.inside(model, stim_radius * 0.95), sc.plausible(model) or (lambda P: True)
+    inside = lambda P: centre(P) & plausible(P)                                  # noqa: E731
     interior = lambda P: inside(P) & interior_mask(model, P, stim_radius)        # noqa: E731
     edge = lambda P: inside(P) & ~interior_mask(model, P, stim_radius)           # noqa: E731
     for set_name, n in SUITES[suite]["sets"].items():
         if set_name in ("on_grid", "off_grid"):
             draw = sc.on_grid if set_name == "on_grid" else sc.off_grid
             p = np.concatenate([draw(grid, n // 2, rng, within=interior), draw(grid, n - n // 2, rng, within=edge)])
-            a = np.tile(sc.default_amplitudes(model), (len(p), 1))
+            a = sc.amplitudes(model, p, rng)
         else:
             cases = sc.hard_cases(model, stim_radius)
             p = np.concatenate([c[0] for c in cases.values()])
@@ -167,7 +169,15 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     sg.set("num_vertical_prfs", str(len(axes.get("mu_y", [0]))))
     if min_coverage is not None:
         sg.set("min_coverage", f"{min_coverage:g}")
-    sig = axes["sigma"]
+    if "sigma_surround" in axes:                                   # DoG: a log-spaced surround axis of its own
+        sur = axes["sigma_surround"]
+        node = ss.find("default_surround_sigmas")
+        if node is None:
+            node = ET.SubElement(ss, "default_surround_sigmas")
+        node.set("num_sigmas", str(len(sur)))
+        node.set("min_sigma", f"{sur.min():g}")
+        node.set("max_sigma", f"{sur.max():g}")
+    sig = axes["sigma"] if "sigma" in axes else axes["sigma_center"]
     sd = ss.find("default_sigmas")
     sd.set("num_sigmas", str(len(sig)))
     sd.set("min_sigma", f"{sig.min():g}")

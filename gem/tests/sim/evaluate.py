@@ -24,6 +24,7 @@ import numpy as np
 ESTIMATE_FIELDS = {
     "gaussian_2d": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor"},
     "gaussian_1d": {"mu": "Centerx0", "sigma": "sigmaMajor"},
+    "dog": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma_center": "sigmaMajor", "sigma_surround": "sigma2"},
 }
 
 #: coverage below this marks an estimate as weakly identifiable (gem.core.coverage)
@@ -69,7 +70,7 @@ def interior_mask(model, P, stim_radius):
     two regimes are scored separately: the interior measures the fitter, the edge its behaviour on
     weakly identifiable pRFs.
     """
-    if model == "gaussian_2d":
+    if model in ("gaussian_2d", "dog"):          # DoG: by its centre
         return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] <= stim_radius
     if model == "gaussian_1d":
         return np.abs(P[:, 0]) + 2.0 * P[:, 1] <= stim_radius
@@ -145,6 +146,68 @@ def dataset_metrics(truth, est):
     return m
 
 
+#: GEM's R2 failure flags (prf_r2_variance_explain): -1 = refined parameters NaN, -2 = all-zero model signal
+R2_FLAGS = (-1.0, -2.0)
+
+
+def feasibility(model, est, n):
+    """Count estimates that are not physically valid; every count should be 0."""
+    out = {}
+    for name in ESTIMATE_FIELDS[model].values():
+        out[f"nonfinite_{name}"] = int(np.count_nonzero(~np.isfinite(est[name][:n])))
+    sizes = ["sigmaMajor"] + (["sigma2"] if model == "dog" else [])
+    out["size_not_positive"] = int(sum(np.count_nonzero(est[k][:n] <= 0) for k in sizes))
+    r2 = est["R2"][:n]
+    flagged = np.isin(r2, R2_FLAGS)
+    out["r2_outside_0_1"] = int(np.count_nonzero(~flagged & ((r2 < -1e-6) | (r2 > 1 + 1e-6) | ~np.isfinite(r2))))
+    if "stimulus_coverage" in est:
+        cov = est["stimulus_coverage"][:n]
+        out["coverage_outside_0_1"] = int(np.count_nonzero((cov < 0) | (cov > 1) | ~np.isfinite(cov)))
+    if model == "dog":
+        out["surround_not_wider"] = int(np.count_nonzero(est["sigma2"][:n] <= est["sigmaMajor"][:n]))
+        out["surround_not_suppressive"] = int(np.count_nonzero(est["surround_amplitude_ratio"][:n] > 0))
+    out["r2_flagged"] = int(np.count_nonzero(flagged))                  # reported, not a violation by itself
+    return out
+
+
+def r2_consistency(truth, est, Y, out_dir):
+    """Largest |R2 written by GEM - R2 of the best fit at GEM's written parameters|, the latter computed with
+    the independent reference. Small means the written parameters and the written fit quality belong together."""
+    from . import fixtures, reference as ref
+    from gem.core import dog
+
+    with open(os.path.join(out_dir, "manifest.json")) as f:
+        manifest = json.load(f)
+    stim = fixtures.load_stimulus(manifest["stimulus"], manifest["hires"])
+    model, n = str(truth["model"]), len(truth["params"])
+    E = np.stack([est[f][:n] for f in ESTIMATE_FIELDS[model].values()], axis=1)
+    Q = ref.dct_basis(stim.num_frames, 1)
+    yp = ref.project_out(Y, Q)
+    if model == "dog":
+        s_c, _ = ref.unit_signals(E[:, [0, 1, 2]], stim)
+        s_s, _ = ref.unit_signals(E[:, [0, 1, 3]], stim)
+        e = dog.score(np.sum(yp * s_c, 1), np.sum(yp * s_s, 1), np.sum(s_c * s_s, 1))[0]
+    else:
+        s, _ = ref.unit_signals(ref.as_2d_params(model, E), stim)
+        e = np.sum(yp * s, 1)
+    r2_ref = e ** 2 / np.sum(yp ** 2, 1)
+    r2 = est["R2"][:n]
+    ok = np.isfinite(r2_ref) & ~np.isin(r2, R2_FLAGS)
+    return float(np.max(np.abs(r2[ok] - r2_ref[ok]))) if ok.any() else 0.0
+
+
+def validity_problems(report, r2_tolerance=1e-5):
+    """Infeasible estimates and R2 inconsistencies in a report (empty list = every fit is valid and consistent)."""
+    problems = []
+    for name, m in report.items():
+        bad = {k: v for k, v in m.get("infeasible", {}).items() if v and k != "r2_flagged"}
+        if bad:
+            problems.append(f"{name}: infeasible estimates {bad}")
+        if m.get("r2_consistency", 0.0) > r2_tolerance:
+            problems.append(f"{name}: written R2 differs from the fit at the written parameters by {m['r2_consistency']:.2e}")
+    return problems
+
+
 def evaluate(out_dir):
     results_dir = os.path.join(out_dir, "results")
     report = {}
@@ -156,7 +219,13 @@ def evaluate(out_dir):
             print(f"missing estimates for {name}", file=sys.stderr)
             continue
         truth = dict(np.load(truth_path))
-        m = dataset_metrics(truth, read_estimates(est_path))
+        est = read_estimates(est_path)
+        m = dataset_metrics(truth, est)
+        m["infeasible"] = feasibility(str(truth["model"]), est, len(truth["params"]))
+        if "R2" in est and os.path.exists(os.path.join(out_dir, "manifest.json")):
+            import nibabel as nib
+            Y = np.asarray(nib.load(os.path.join(out_dir, f"{name}_bold.nii.gz")).dataobj, dtype=np.float64)
+            m["r2_consistency"] = r2_consistency(truth, est, Y.reshape(len(truth["params"]), -1), out_dir)
         m.update(set=str(truth["set"]), cnr=float(truth["cnr"]), noise=str(truth["noise"]), model=str(truth["model"]))
         report[name] = m
     return report
@@ -228,6 +297,8 @@ def main(argv=None):
     if not report:
         raise SystemExit("no datasets evaluated")
     print_report(report)
+    problems = validity_problems(report)
+    print("\nINVALID:\n  " + "\n  ".join(problems) if problems else "\nall estimates feasible and consistent with their R2")
     dest = args.save_as or os.path.join(args.out_dir, "results", "metrics.json")
     with open(dest, "w") as f:
         json.dump(report, f, indent=1)

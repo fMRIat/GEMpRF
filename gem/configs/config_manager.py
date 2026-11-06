@@ -165,6 +165,10 @@ class ConfigurationWrapper:
             "min_sigma": float,
             "max_sigma": float
         })
+        # DoG model only: surround sigmas, log-spaced (absent -> 16 values from 1 to 16 deg)
+        cls.default_surround_sigmas = {"num_sigmas": 16, "min_sigma": 1.0, "max_sigma": 16.0}
+        cls.default_surround_sigmas.update(cls.parse_attrs(cls.search_space.get("default_surround_sigmas"), {
+            "num_sigmas": int, "min_sigma": float, "max_sigma": float}))
 
         # default hrf
         cls.default_hrf = cls.parse_attrs(cls.search_space.get("default_hrf"), {

@@ -227,11 +227,16 @@ class PRFSpace:
         return columns.reshape(len(full), -1)
 
     # validate the multi-dimensional points (e.g. in case of DoG model, sigma2 should be greater than sigma1)
+    @property
+    def validated_full_indices(self) -> np.ndarray:
+        """Position of every validated point in the full grid (xy-major, extra dimensions in C order)."""
+        if self.__validated_multidim_indices is None:
+            return np.arange(len(self.__all_multi_dim_points_arr_cpu))
+        return np.asarray(self.__validated_multidim_indices)
+
     def keep_points(self, mask) -> None:
         """Keep only the grid points where ``mask`` (one bool per point of multi_dim_points_cpu) is True."""
-        current = (np.arange(len(self.__all_multi_dim_points_arr_cpu)) if self.__validated_multidim_indices is None
-                   else np.asarray(self.__validated_multidim_indices))
-        self.__validated_multidim_indices = current[np.asarray(mask, dtype=bool)]
+        self.__validated_multidim_indices = self.validated_full_indices[np.asarray(mask, dtype=bool)]
         self._neighbour_lookup = None
 
     def keep_validated_sampling_points(self, validation_function: Callable)->None:

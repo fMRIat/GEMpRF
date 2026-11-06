@@ -86,3 +86,10 @@ def test_no_regression_against_frozen_baseline(report):
     with open(BASELINE) as f:
         problems = evaluate.compare(report, json.load(f))
     assert not problems, "\n".join(problems)
+
+
+def test_all_estimates_are_feasible_and_consistent(report):
+    """Every estimate of every dataset: finite, positive sizes, R2 in [0, 1] (or a documented failure flag),
+    coverage in [0, 1], and the written R2 equal to the best fit at the written parameters."""
+    problems = evaluate.validity_problems(report)
+    assert not problems, "\n".join(problems)
