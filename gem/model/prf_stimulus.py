@@ -26,6 +26,9 @@ class Stimulus:
         stimulus_img = nib.load(stimulus_file_path)
         self.size_in_degrees = size_in_degrees
         self.org_data = (stimulus_img.get_fdata()).squeeze()
+        if self.org_data.ndim == 2:
+            # a 1-D stimulus (positions x frames, e.g. numerosity): one row of the (rows, cols, frames) layout
+            self.org_data = self.org_data[None, :, :]
         if binarize:
             if not np.all(np.isin(self.org_data, [0, 1])):  
                 Logger.print_yellow_message("Warning: Stimulus data contains values other than 0 and 1. Binarizing...", print_file_name=False)
@@ -38,6 +41,8 @@ class Stimulus:
         self.height = int(stim_config["height"])
         self.x_range_cpu = np.linspace(-float(stim_config["visual_field"]), +float(stim_config["visual_field"]), int(stim_config["width"]))
         self.y_range_cpu = np.linspace(-float(stim_config["visual_field"]), +float(stim_config["visual_field"]), int(stim_config["height"]))
+        if int(stim_config["height"]) == 1:
+            self.y_range_cpu = np.zeros(1)  # a single row (1-D stimulus) sits at y = 0, not at -visual_field
         self.x_range_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(self.x_range_cpu,))
         self.y_range_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(self.y_range_cpu,))
         self.__header = stimulus_img.header
@@ -108,7 +113,7 @@ class Stimulus:
         resampled_stimulus_shape[1] / (original_stimulus_shape[1]), # TODO: MAybe "-1" needs to be removed !!!!
         resampled_stimulus_shape[2] / (original_stimulus_shape[2]), # 1  # Keep the number of time points unchanged        
         )   
-        self.resampled_data = zoom(self.org_data.squeeze(), resampling_factors, order=1)
+        self.resampled_data = zoom(self.org_data, resampling_factors, order=1)  # org_data is (rows, cols, frames) already; a 1-D stimulus is one row
         
         # # To use High Resolution Stimulus
         # self.resampled_data = self.org_data

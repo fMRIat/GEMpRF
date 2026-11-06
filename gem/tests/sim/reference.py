@@ -6,7 +6,8 @@ test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
 
 * Visual field: the stimulus array is (rows, cols, frames). Row ``r`` sits at
   ``y = linspace(-vf, vf, rows)[r]`` and column ``c`` at ``x = linspace(-vf, vf, cols)[c]``, with
-  ``vf`` the stimulus radius in degrees (config ``stimulus/visual_field``). No flips.
+  ``vf`` the stimulus radius in degrees (config ``stimulus/visual_field``). No flips. A 1-D stimulus is a
+  single row, at y = 0.
 * pRF weights are *not* area-normalised: an isotropic Gaussian has peak 1 (as GEM's CUDA kernel).
 * HRF: SPM two-gamma sampled at ``arange(t_start, t_stop, TR)``, normalised to unit sum
   (config ``default_hrf``). Convolution is causal and truncated to the stimulus length.
@@ -15,15 +16,17 @@ test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
 * Nuisance: ``2*nDCT + 1`` cosines ``cos(f * linspace(0, 2pi, T))`` for ``f = 0, 0.5, ..., nDCT``,
   orthonormalised by QR. GEM projects them out of model signals and data.
 
-Parameter names follow prfmodel (``mu_x, mu_y, sigma`` + linear ``amplitude``). Further models (1-D,
-elliptical, DoG, CSS, DN) existed in commit ab190d1 and are re-added with the step that implements them.
+Models (parameter names follow prfmodel): ``gaussian_2d`` (mu_x, mu_y, sigma) and ``gaussian_1d``
+(mu, sigma; a Gaussian along x on a one-row stimulus), each with a linear ``amplitude``. Further models
+(elliptical, DoG, CSS, DN) existed in commit ab190d1 and are re-added with the step that implements them.
 """
 from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import special
 
-MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",))}
+MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
+          "gaussian_1d": (("mu", "sigma"), ("amplitude",))}
 
 
 def parameter_names(model):
@@ -65,7 +68,7 @@ class RefStimulus:
     def pixel_coordinates(self):
         """(x, y) per pixel, flattened in C order over (rows, cols)."""
         rows, cols = self.frames.shape[:2]
-        ys = np.linspace(-self.radius, self.radius, rows)
+        ys = np.linspace(-self.radius, self.radius, rows) if rows > 1 else np.zeros(1)
         xs = np.linspace(-self.radius, self.radius, cols)
         yy, xx = np.meshgrid(ys, xs, indexing="ij")
         return xx.ravel(), yy.ravel()
@@ -154,12 +157,20 @@ def bold_signals(params, stim: RefStimulus):
     return sample_frames(convolve_causal(neural, hrf_curve(stim)), stim)
 
 
+def as_2d_params(model, params):
+    """(n, 3) mu_x, mu_y, sigma for either model (1-D: mu_y = 0, on the one-row stimulus)."""
+    params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    if model == "gaussian_2d":
+        return params
+    if model == "gaussian_1d":
+        return np.c_[params[:, 0], np.zeros(len(params)), params[:, 1]]
+    raise KeyError(model)
+
+
 def predict(model, params, amplitudes, stim: RefStimulus):
     """(n, T) prediction = amplitude * signal (no baseline, no nuisance)."""
-    if model != "gaussian_2d":
-        raise KeyError(model)
     amplitudes = np.atleast_2d(np.asarray(amplitudes, dtype=np.float64))
-    return amplitudes[:, :1] * bold_signals(params, stim)
+    return amplitudes[:, :1] * bold_signals(as_2d_params(model, params), stim)
 
 
 # --------------------------------------------------------------------------------------------------

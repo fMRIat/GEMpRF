@@ -62,3 +62,23 @@ def test_fixtures_evaluate_and_regression_check():
         assert all(m["fallback"]["x_too_far"] == m["fallback"]["total"] == 10 for m in worse.values())
     finally:
         shutil.rmtree(TEMP, ignore_errors=True)
+
+
+def test_1d_fixtures_write_a_one_row_stimulus_and_a_1d_gaussian_config():
+    import nibabel as nib
+    from gem.configs.config_manager import ConfigurationWrapper as cfg
+
+    out = TEMP + "_1d"
+    shutil.rmtree(out, ignore_errors=True)
+    try:
+        fixtures.main([out, "--model", "gaussian_1d", "--suite", "quick", "--seed", "1"])
+        stim = np.asarray(nib.load(os.path.join(out, fixtures.STIMULUS_FILENAME)).dataobj)
+        assert stim.shape == (1, 101, 1, 200) and stim.squeeze().ndim == 2     # GEM reads it as one row
+        cfg.load_configuration(run_type=None, config_filepath=os.path.join(out, "config.xml"))
+        assert cfg.pRF_model_details["model"] == "1d_gaussian"
+        assert cfg.stimulus["height"] == "1" and cfg.stimulus["width"] == "101"
+        assert cfg.default_spatial_grid["num_horizontal_prfs"] == 51
+        truth = np.load(glob.glob(os.path.join(out, "*_truth.npz"))[0])
+        assert truth["params"].shape[1] == 2 and list(truth["parameter_names"]) == ["mu", "sigma"]
+    finally:
+        shutil.rmtree(out, ignore_errors=True)

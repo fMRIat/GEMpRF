@@ -21,8 +21,6 @@ from gem.model.selected_prf_model import SelectedPRFModel
 from gem.model.prf_stimulus import Stimulus
 from gem.model.prf_model import PRFModel
 from gem.space.PRFSpace import PRFSpace
-from gem.model.prf_model import GaussianModelParams
-from gem.model.prf_model import DoGModelParams
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 from gem.utils.gem_write_to_file import GemWriteToFile
 from gem.utils.logger import Logger
@@ -187,8 +185,7 @@ class SignalSynthesizer:
 
 
     @classmethod
-    # def compute_signals_batches(cls, prf_space : PRFSpace, points_indices_mask : np.ndarray,  prf_model : PRFModel, stimulus : Stimulus, derivative_wrt : Enum, orthonormalized_model_signals : cp.ndarray = None):  # NOTE: use Enum for derivative_wrt
-    def compute_signals_batches(cls, prf_multi_dim_points_cpu : np.ndarray, points_indices_mask : np.ndarray,  prf_model : PRFModel, stimulus : Stimulus, derivative_wrt : Enum, orthonormalized_model_signals : cp.ndarray = None, cfg = None):  # NOTE: use Enum for derivative_wrt
+    def compute_signals_batches(cls, prf_multi_dim_points_cpu : np.ndarray, points_indices_mask : np.ndarray,  prf_model : PRFModel, stimulus : Stimulus, derivative_wrt=None, orthonormalized_model_signals : cp.ndarray = None, cfg = None):
         # results batches
         result_batches = [] 
 
@@ -198,7 +195,9 @@ class SignalSynthesizer:
         else:
             multi_dim_points_cpu = prf_multi_dim_points_cpu[points_indices_mask] # prf_space.multi_dim_points_cpu[points_indices_mask]
 
-        stim_width, stim_height, stim_frames = stimulus.data_shape()
+        # (rows, cols, frames): rows are the height. This used to read (width, height, frames), which only
+        # worked for square stimuli; a 1-D (one-row) or any non-square stimulus got x and y scrambled.
+        stim_height, stim_width, stim_frames = stimulus.data_shape()
 
         single_timecourse_length = stim_frames
         model_curve_length = stim_height * stim_width
@@ -219,10 +218,11 @@ class SignalSynthesizer:
         total_signals = len(prf_multi_dim_points_cpu)             
         per_signal_and_model_curve_required_mem_gb = ((single_timecourse_length + model_curve_length) * 8) / (1024 ** 3) # 8 bytes per float64
         
-        if (derivative_wrt.value == -1): 
+        # derivative_wrt: None -> the model curves, k -> the derivative w.r.t. the model's k-th parameter
+        if derivative_wrt is None:
             cuda_kernel = prf_model.model_curves_kernel
         else:
-            cuda_kernel = prf_model.derivatives_kernels_list[derivative_wrt.value]
+            cuda_kernel = prf_model.derivatives_kernels_list[int(derivative_wrt)]
 
         available_gpus, num_gpus = SignalSynthesizer.get_available_gpus(total_signals, cfg)
 
@@ -276,8 +276,8 @@ class SignalSynthesizer:
                         stimulus_height=stim_height,
                         stimulus_width=stim_width,
                         cuda_kernel=cuda_kernel,                        
-                        multi_dim_points_gpu=cp.asarray(multi_dim_points_cpu[full_range_signals_in_chunk_indices]),
-                        num_dimension=prf_model.num_dimensions)
+                        multi_dim_points_gpu=cp.asarray(prf_model.kernel_points(multi_dim_points_cpu[full_range_signals_in_chunk_indices])),
+                        num_dimension=prf_model.kernel_num_dimensions)
                     
                     # the signal is complete at this point: downsample the finished timecourses
                     if downsampled_frame_indices is not None:

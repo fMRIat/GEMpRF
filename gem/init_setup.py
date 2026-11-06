@@ -22,6 +22,7 @@ import numpy as np
 
 # gem imports
 from gem.model.prf_gaussian_model import PRFGaussianModel
+from gem.model.prf_gaussian_1d_model import PRFGaussian1DModel
 from gem.space.PRFSpace import PRFSpace
 from gem.model.selected_prf_model import SelectedPRFModel
 from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
@@ -144,19 +145,24 @@ def run_selected_program(selected_program, config_filepath):
             archived_config.write(config_contents)
         cfg.result_dir = result_dir
 
+    # selected pRF model
+    selected_prf_model = GEMpRFAnalysis.get_selected_prf_model(cfg)
+
     # ...prf spatial points
     if spatial_points_xy is None:
-        if selected_program == SelectedProgram.GEMAnalysis:
+        if selected_prf_model == SelectedPRFModel.GAUSSIAN_1D:
+            # positions on the 1-D stimulus axis: num_horizontal_prfs values over +-visual_field_radius
+            radius = float(cfg.default_spatial_grid["visual_field_radius"])
+            spatial_points_xy = np.linspace(-radius, radius, int(cfg.default_spatial_grid["num_horizontal_prfs"]))[:, None]
+        elif selected_program == SelectedProgram.GEMAnalysis:
             spatial_points_yx = GEMpRFAnalysis.get_prf_spatial_points(cfg) # this will return the spatial points in (row/y, col/x) format
+            # convert spatial points from (row, col) to (col, row)
+            spatial_points_xy = spatial_points_yx[:, [1, 0]]
 
-        # convert spatial points from (row, col) to (col, row)
-        spatial_points_xy = spatial_points_yx
-        spatial_points_xy = spatial_points_yx[:, [1, 0]]
-
-    # selected pRF model
-    selected_prf_model = GEMpRFAnalysis.get_selected_prf_model(cfg)                
-    if selected_prf_model == SelectedPRFModel.GAUSSIAN:             
-        prf_model = PRFGaussianModel(visual_field_radius= np.max(spatial_points_xy)) 
+    if selected_prf_model == SelectedPRFModel.GAUSSIAN:
+        prf_model = PRFGaussianModel(visual_field_radius= np.max(spatial_points_xy))
+    elif selected_prf_model == SelectedPRFModel.GAUSSIAN_1D:
+        prf_model = PRFGaussian1DModel(visual_field_radius=np.max(np.abs(spatial_points_xy)))
 
     # additional dimensions
     if selected_program == SelectedProgram.GEMAnalysis:

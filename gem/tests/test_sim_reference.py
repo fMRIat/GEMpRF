@@ -135,3 +135,15 @@ def test_hard_cases_evaluate():
     stim = _stim2d()
     for name, (params, amps) in sc.hard_cases("gaussian_2d").items():
         assert np.all(np.isfinite(ref.predict("gaussian_2d", params, np.repeat(amps, len(params), axis=0), stim))), name
+
+
+def test_gaussian_1d_is_the_2d_gaussian_on_a_one_row_stimulus_at_y_zero():
+    stim = sc.bar_stimulus_1d(size=61, n_frames=100)
+    x, y = stim.pixel_coordinates()
+    assert np.all(y == 0) and np.allclose(x, np.linspace(-10, 10, 61))
+    p1 = np.array([[2.0, 1.5], [-6.0, 0.4]])
+    assert np.array_equal(ref.predict("gaussian_1d", p1, [[1.0], [1.0]], stim),
+                          ref.predict("gaussian_2d", np.c_[p1[:, 0], np.zeros(2), p1[:, 1]], [[1.0], [1.0]], stim))
+    sim = ref.simulate("gaussian_1d", [[2.0, 1.5]], [[0.7]], stim, drift_scale=10.0, seed=2)
+    beta, r2 = ref.best_linear_fit(ref.as_2d_params("gaussian_1d", [[2.0, 1.5]])[0], sim.Y[:, 0], stim)
+    assert np.isclose(beta, 0.7, rtol=1e-8) and r2 > 1 - 1e-10

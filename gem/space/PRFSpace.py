@@ -177,11 +177,12 @@ class PRFSpace:
                     
         return self.__all_multi_dim_points_arr_cpu     
 
-    def neighbour_columns(self, winners, num_neighbors: int = 9) -> np.ndarray:
+    def neighbour_columns(self, winners, num_neighbors: int = None) -> np.ndarray:
         """Neighbourhood of each winning grid point, computed on demand for these points only.
 
         ``winners`` are indices into ``multi_dim_points_cpu`` (the validated grid). Returns a host
-        (len(winners), num_neighbors * 3**num_extra_dimensions) int64 array of validated-grid indices,
+        (len(winners), num_neighbors * 3**num_extra_dimensions) int64 array of validated-grid indices
+        (``num_neighbors`` defaults to 3**num_spatial_dimensions),
         padded with -1 where a neighbour falls outside the grid or was not validated.
 
         The neighbourhood is GEM's: the ``num_neighbors`` nearest xy grid points (KD-tree, so custom,
@@ -193,6 +194,8 @@ class PRFSpace:
         builds the grid in. The former precompute used Fortran order (multidim2flatIdx), which agrees
         only while there is a single extra dimension.
         """
+        if num_neighbors is None:
+            num_neighbors = 3 ** self.num_spatial_dimensions    # 3 x 3 block in 2-D, 3 positions in 1-D
         if getattr(self, "_neighbour_lookup", None) is None or self._neighbour_lookup[0] != num_neighbors:
             _, xy_nn, _ = self.kdtree.query(self.points_xy, k=num_neighbors)
             num_all = len(self.__all_multi_dim_points_arr_cpu)

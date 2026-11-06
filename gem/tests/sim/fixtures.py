@@ -37,7 +37,7 @@ STIM_3N2 = os.path.join(REPO_GEM_DIR, "tests", "testdata", "simulated", "3n2", "
 CONFIG_TEMPLATE = os.path.join(REPO_GEM_DIR, "configs", "analysis_configs", "analysis_config.xml")
 
 #: reference model name -> GEM <pRF_model><model> value, for models GEM can fit today
-GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian"}
+GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian"}
 
 #: (set, CNR, noise) combinations per suite; n vertices per set
 SUITES = {
@@ -58,6 +58,8 @@ def load_stimulus(kind, hires):
         stim = ref.RefStimulus(frames=frames, TR=float(img.header["pixdim"][4]), radius=10.0)
     elif kind == "bar2d":
         stim = sc.bar_stimulus_2d(size=101, n_frames=200, radius=10.0)
+    elif kind == "bar1d":
+        stim = sc.bar_stimulus_1d(size=101, n_frames=200, radius=10.0)
     else:
         raise ValueError(kind)
     if hires and hires > 1:
@@ -72,7 +74,7 @@ def truth_sets(model, suite, grid, rng, stim_radius):
     sets = {}
     # centres inside the stimulus; half the truths with the whole pRF inside (interior, well identified),
     # half reaching over the aperture edge (position/size trade-off) -- scored separately by evaluate
-    inside = sc.disc(stim_radius * 0.95)
+    inside = sc.inside(model, stim_radius * 0.95)
     interior = lambda P: inside(P) & interior_mask(model, P, stim_radius)        # noqa: E731
     edge = lambda P: inside(P) & ~interior_mask(model, P, stim_radius)           # noqa: E731
     for set_name, n in SUITES[suite]["sets"].items():
@@ -157,11 +159,11 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     hrf.set("normalize", "true")
 
     axes = grid_spec.axes
-    xy = axes["mu_x"]
+    xy = axes["mu_x"] if "mu_x" in axes else axes["mu"]          # 1-D model: positions along x only
     sg = ss.find("default_spatial_grid")
     sg.set("visual_field_radius", f"{xy.max():g}")
     sg.set("num_horizontal_prfs", str(len(xy)))
-    sg.set("num_vertical_prfs", str(len(axes["mu_y"])))
+    sg.set("num_vertical_prfs", str(len(axes.get("mu_y", [0]))))
     sig = axes["sigma"]
     sd = ss.find("default_sigmas")
     sd.set("num_sigmas", str(len(sig)))
@@ -178,7 +180,8 @@ def main(argv=None):
     ap.add_argument("out_dir")
     ap.add_argument("--model", default="gaussian_2d", choices=sorted(ref.MODELS))
     ap.add_argument("--suite", default="standard", choices=sorted(SUITES))
-    ap.add_argument("--stimulus", default="3n2", choices=["3n2", "bar2d"])
+    ap.add_argument("--stimulus", default=None, choices=["3n2", "bar2d", "bar1d"],
+                    help="default: 3n2 for the 2-D model, bar1d for the 1-D model")
     ap.add_argument("--hires", type=int, default=0, help="upsample the stimulus in time by this factor")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; the first is the default GPU")
@@ -192,6 +195,10 @@ def main(argv=None):
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
     rng = np.random.default_rng(args.seed)
+    if args.stimulus is None:
+        args.stimulus = "bar1d" if args.model == "gaussian_1d" else "3n2"
+    if (args.model == "gaussian_1d") != (args.stimulus == "bar1d"):
+        raise SystemExit(f"model {args.model} needs a {'1-D' if args.model == 'gaussian_1d' else '2-D'} stimulus")
     stim = load_stimulus(args.stimulus, args.hires)
     grid = sc.default_grid(args.model)
     write_nifti(os.path.join(out_dir, STIMULUS_FILENAME), stim.frames[:, :, None, :], stim.TR)

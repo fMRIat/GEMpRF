@@ -22,6 +22,9 @@ def stimulus_coverage(params, x_coords, y_coords, stimulated, chunk=8192, xp=Non
     x_coords   : (cols,) x of each stimulus column;  y_coords : (rows,) y of each stimulus row
     stimulated : (rows, cols) bool, True where the stimulus is ever non-zero
     Returns (V,) in [0, 1]; NaN where the parameters are NaN.
+
+    A single stimulus row is a 1-D stimulus (1-D Gaussian model): the pRF is then a 1-D Gaussian along x,
+    whose integral is sqrt(2 pi) sigma, and mu_y is ignored.
     """
     xp = xp or array_namespace(params, x_coords, y_coords, stimulated)
     params = xp.asarray(params, dtype=xp.float64)
@@ -37,6 +40,10 @@ def stimulus_coverage(params, x_coords, y_coords, stimulated, chunk=8192, xp=Non
         mx, my, s = p[:, 0:1], p[:, 1:2], xp.abs(p[:, 2:3])
         gx = xp.exp(-(x[None, :] - mx) ** 2 / (2.0 * s ** 2))            # (B, cols)
         gy = xp.exp(-(y[None, :] - my) ** 2 / (2.0 * s ** 2))            # (B, rows)
-        inside = xp.sum((gy @ mask) * gx, axis=1) * dx * dy
-        out[start:start + chunk] = inside / (2.0 * xp.pi * s[:, 0] ** 2)
+        if y.shape[0] == 1:
+            inside = (gx @ mask[0]) * dx
+            out[start:start + chunk] = inside / (xp.sqrt(2.0 * xp.pi) * s[:, 0])
+        else:
+            inside = xp.sum((gy @ mask) * gx, axis=1) * dx * dy
+            out[start:start + chunk] = inside / (2.0 * xp.pi * s[:, 0] ** 2)
     return xp.clip(out, 0.0, 1.0)

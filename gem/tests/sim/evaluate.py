@@ -23,6 +23,7 @@ import numpy as np
 #: GEM output field per reference parameter, per model
 ESTIMATE_FIELDS = {
     "gaussian_2d": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor"},
+    "gaussian_1d": {"mu": "Centerx0", "sigma": "sigmaMajor"},
 }
 
 #: coverage below this marks an estimate as weakly identifiable (gem.core.coverage)
@@ -68,10 +69,11 @@ def interior_mask(model, P, stim_radius):
     two regimes are scored separately: the interior measures the fitter, the edge its behaviour on
     weakly identifiable pRFs.
     """
-    size_col = {"gaussian_2d": 2}.get(model)
-    if size_col is None:
-        return np.ones(len(P), dtype=bool)
-    return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, size_col] <= stim_radius
+    if model == "gaussian_2d":
+        return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] <= stim_radius
+    if model == "gaussian_1d":
+        return np.abs(P[:, 0]) + 2.0 * P[:, 1] <= stim_radius
+    return np.ones(len(P), dtype=bool)
 
 
 def _block(P, E, steps, names, reverted):

@@ -20,22 +20,32 @@ import gem.model.selected_prf_model as SelectedPRFModel
 import gem.space.PRFSpace as PRFSpace
 import gem.model.prf_stimulus as Stimulus
 
-class GaussianModelParams(Enum):
-    NONE = -1
-    X0 = 0
-    Y0 = 1
-    SIGMA = 2
-
-class DoGModelParams(Enum):
-    X0 = 1
-    Y0 = 2
-    SIGMA_MAJOR = 3  
-    SIGMA_MINOR = 4  
-
-
 class PRFModel(metaclass=abc.ABCMeta):
-    """A Parser metaclass that will be used for parser class creation. This interface is used for concrete classes to inherit from.
+    """Base class of the pRF models.
+
+    Besides the abstract interface below, a model tells the generic fitting machinery how to treat its
+    parameter columns. The defaults describe the 2-D Gaussian (x, y, sigma); other models override them.
     """
+
+    #: dimensions of the pRF centre (2: x, y; 1: a position on a 1-D stimulus axis)
+    num_spatial_dimensions = 2
+    #: parameter columns that are sizes: the model is even in them, so they are stored as magnitudes
+    size_columns = (2,)
+    #: grid-fallback reason bit name for each parameter column (see GEMpRFAnalysis.FALLBACK_REASON_BITS)
+    fallback_axis_bits = ("x_too_far", "y_too_far", "sigma_too_far")
+    #: results-file field for each parameter column
+    output_columns = ("Centerx0", "Centery0", "sigmaMajor")
+    #: parameters per point the CUDA kernels read (x, y, sigma)
+    kernel_num_dimensions = 3
+
+    def kernel_points(self, points):
+        """Grid/refined points (N, num_dimensions) as the CUDA kernels read them (N, kernel_num_dimensions)."""
+        return points
+
+    def to_output_xy_sigma(self, params):
+        """(N, num_dimensions) parameters as the results files' (Centerx0, Centery0, sigmaMajor) columns."""
+        return params
+
     @classmethod
     def __subclasshook__(cls, subclass):
         return (

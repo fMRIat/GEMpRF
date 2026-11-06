@@ -56,7 +56,16 @@ def gem_gaussian_grid(radius=13.5, n_xy=51, sigmas=np.linspace(0.5, 5.0, 8)):
 def default_grid(model, radius=13.5, n_xy=51):
     if model == "gaussian_2d":
         return gem_gaussian_grid(radius, n_xy)
+    if model == "gaussian_1d":
+        # GEM's 1-D grid: num_horizontal_prfs positions over +-radius, |mu| < radius; the 2-D sigmas
+        return GridSpec({"mu": np.linspace(-radius, radius, n_xy), "sigma": np.linspace(0.5, 5.0, 8)},
+                        valid=lambda P: np.abs(P[:, 0]) < radius)
     raise KeyError(model)
+
+
+def inside(model, radius):
+    """Predicate: pRF centre within ``radius`` (2-D: a disc, 1-D: an interval)."""
+    return disc(radius) if model == "gaussian_2d" else (lambda P: np.abs(P[:, 0]) < radius)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -98,9 +107,15 @@ def off_grid(grid: GridSpec, n, rng, within=None, margin=0.15):
 
 def hard_cases(model, stim_radius=10.0):
     """Named hand-picked truth sets for the regimes that break fits. Returns {name: (params, amplitudes)}."""
+    r = stim_radius
+    if model == "gaussian_1d":
+        return {
+            "small_sigma": (np.array([[2.0, 0.25], [-4.0, 0.35]]), [[1.0]]),
+            "aperture_edge": (np.array([[r * 0.95, 1.0], [-r, 1.0], [r * 1.15, 1.0]]), [[1.0]]),
+            "large_sigma": (np.array([[0.0, 8.0], [3.0, 6.0]]), [[1.0]]),
+        }
     if model != "gaussian_2d":
         raise KeyError(model)
-    r = stim_radius
     edge = np.array([[r * 0.95, 0.0], [0.0, -r], [r * 0.75, r * 0.75], [r * 1.15, 0.0]])
     return {
         "small_sigma": (np.array([[2.0, 1.0, 0.25], [-4.0, 3.0, 0.35]]), [[1.0]]),
@@ -116,6 +131,18 @@ def default_amplitudes(model):
 # --------------------------------------------------------------------------------------------------
 # Stimuli
 # --------------------------------------------------------------------------------------------------
+
+def bar_stimulus_1d(size=101, n_frames=200, radius=10.0, bar_width=2.0, TR=1.0):
+    """A 1-D stimulus (one row): a bar sweeping the axis four times, alternating direction, with blanks."""
+    x = np.linspace(-radius, radius, size)
+    frames = np.zeros((1, size, n_frames))
+    sweep = n_frames // 5
+    for k in range(4):
+        centres = np.linspace(-radius, radius, sweep)[:: 1 if k % 2 == 0 else -1]
+        for i, c in enumerate(centres):
+            frames[0, np.abs(x - c) <= bar_width / 2, k * (sweep + sweep // 4) + i] = 1.0
+    return ref.RefStimulus(frames=frames, TR=TR, radius=radius)
+
 
 def bar_stimulus_2d(size=51, n_frames=120, radius=10.0, bar_width=2.5, TR=1.0):
     """A small synthetic 2-D bar stimulus (4 directions) inside a disc aperture, for CPU tests."""

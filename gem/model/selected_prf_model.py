@@ -15,3 +15,4 @@ class SelectedPRFModel(Enum):
     DoG = 1
     CSS = 2
     NoneType = 3
+    GAUSSIAN_1D = 4

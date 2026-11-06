@@ -3,7 +3,6 @@ import cupy as cp
 from gem.utils.hpc_cupy_utils import HpcUtils as Utils
 from gem.model import prf_model
 from gem.signals.signal_synthesizer import SignalSynthesizer
-from gem.model.prf_model import GaussianModelParams
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 
 class R2:
