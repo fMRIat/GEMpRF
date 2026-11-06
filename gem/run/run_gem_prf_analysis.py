@@ -293,6 +293,25 @@ class GEMpRFAnalysis:
         return refined_S_cpu
 
     @classmethod
+    def cut_low_coverage_grid_points(cls, cfg, prf_space, prf_model, stimuli):
+        """Drop grid points whose pRF lies less than ``min_coverage`` on the stimulus (0 = keep all).
+
+        The data say almost nothing about a pRF the stimulus barely touches. Centres outside the
+        stimulated field are kept as long as enough of the pRF overlaps it. CPU study of 2026-11-06 at 0.1:
+        pRFs centred in the field unchanged, ~10% fewer grid points, pRFs centred outside the field
+        somewhat more accurate at low CNR. Runs before any model signal is synthesized.
+        """
+        min_coverage = float(cfg.default_spatial_grid.get("min_coverage", 0.1))
+        if min_coverage <= 0:
+            return
+        coverage = cls.compute_stimulus_coverage(prf_model.to_output_xy_sigma(prf_space.multi_dim_points_cpu), stimuli)
+        if coverage is None:
+            return
+        keep = coverage >= min_coverage
+        prf_space.keep_points(keep)
+        Logger.print_green_message(f"Grid: {int(keep.sum())} of {keep.size} points have stimulus coverage >= {min_coverage:g}", print_file_name=False)
+
+    @classmethod
     def compute_stimulus_coverage(cls, params_xy_host, stimuli):
         """Per-vertex ``stimulus_coverage`` (gem.core.coverage) for the final estimates, or None.
 
@@ -780,13 +799,21 @@ class GEMpRFAnalysis:
                 self.O_gpu = O_gpu
                 self.prf_analysis = prf_analysis
 
+        # every task's stimulus first: the grid cut counts a pixel if any of the runs stimulates it
+        stimuli = {}
+        for concatenate_block_info in required_concatenations_info:
+            for single_stimulus_info in concatenate_block_info.all_stimuli_info:
+                if single_stimulus_info.stimulus_task not in stimuli:
+                    stimuli[single_stimulus_info.stimulus_task] = GEMpRFAnalysis.load_stimulus(cfg, single_stimulus_info)
+        cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, list(stimuli.values()))
+
         # NOTE: Compute TASK-SPECIFIC data, such as Stimulus, O_gpu, and Prediction signals (and their derivatives) for each stimulus
         for concatenate_block_info in required_concatenations_info:
             # NOTE: ----------------- STIMULUS SPECIFIC VARIABLES: load all the required stimulus for each participating input data in the concatenation
             for single_stimulus_info in concatenate_block_info.all_stimuli_info:
                 stimulus_task_name = single_stimulus_info.stimulus_task 
                 if stimulus_task_name not in task_specific_data_dict: 
-                    task_specific_stimulus = GEMpRFAnalysis.load_stimulus(cfg, single_stimulus_info)
+                    task_specific_stimulus = stimuli[stimulus_task_name]
                     #...get Orthogonalization matrix
                     # NOTE: use the correct stimulus as the number of frames could be different!!!!!!!!!!!!!!
                     ortho_matrix_dim = task_specific_stimulus.NumFrames if (not task_specific_stimulus.HighTemporalResolutionEnabled) else task_specific_stimulus.NumFramesDownsampled
@@ -1083,6 +1110,7 @@ class GEMpRFAnalysis:
             stimulus_info = GemBidsHandler.get_non_bids_stimulus_info(cfg)
         stimulus = GEMpRFAnalysis.load_stimulus(cfg, stimulus_info)
         report.set_setup_timing(stimulus_sec=time.time() - _t_stimulus)
+        cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, stimulus)
 
         #...get Orthogonalization matrix
         ortho_matrix_dim = stimulus.NumFrames if (not stimulus.HighTemporalResolutionEnabled) else stimulus.NumFramesDownsampled

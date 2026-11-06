@@ -99,7 +99,8 @@ def write_nifti(path, data, tr):
     nib.save(img, path)
 
 
-def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None):
+def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
+                 min_coverage=None):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
@@ -164,6 +165,8 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     sg.set("visual_field_radius", f"{xy.max():g}")
     sg.set("num_horizontal_prfs", str(len(xy)))
     sg.set("num_vertical_prfs", str(len(axes.get("mu_y", [0]))))
+    if min_coverage is not None:
+        sg.set("min_coverage", f"{min_coverage:g}")
     sig = axes["sigma"]
     sd = ss.find("default_sigmas")
     sd.set("num_sigmas", str(len(sig)))
@@ -189,6 +192,8 @@ def main(argv=None):
     ap.add_argument("--no-refine", action="store_true", help="grid search only (convention check)")
     ap.add_argument("--trust-region", type=float, default=None,
                     help="refine trust region in grid steps (0 = off, i.e. pre-change GEM); default: config template")
+    ap.add_argument("--min-coverage", type=float, default=None,
+                    help="grid cut: drop points whose pRF lies less than this on the stimulus (0 = off); default: template")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
     args = ap.parse_args(argv)
 
@@ -227,7 +232,7 @@ def main(argv=None):
     if args.model in GEM_MODEL_NAMES:
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
-                           trust_region=args.trust_region)
+                           trust_region=args.trust_region, min_coverage=args.min_coverage)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

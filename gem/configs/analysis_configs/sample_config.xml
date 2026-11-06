@@ -159,7 +159,8 @@
 
     <default_spatial_grid visual_field_radius="12"
                           num_horizontal_prfs="51"
-                          num_vertical_prfs="51"/>
+                          num_vertical_prfs="51"
+                          min_coverage="0.1"/> <!-- drop grid points whose pRF lies less than this fraction on the stimulus (0 = keep all) -->
 
     <default_sigmas num_sigmas="8" min_sigma="0.5" max_sigma="5"/>
     <nDCT value="1" comment="DCT bases to account for low frequency drift. Generate (2 * nDCT + 1) cosine regressors"/>

@@ -152,8 +152,12 @@ class ConfigurationWrapper:
         cls.default_spatial_grid = cls.parse_attrs(cls.search_space.get("default_spatial_grid"), {
             "visual_field_radius": float,
             "num_horizontal_prfs": int,
-            "num_vertical_prfs": int
+            "num_vertical_prfs": int,
+            "min_coverage": float,
         })
+        # grid points whose pRF lies less than this fraction on the stimulus are dropped (0 = keep all);
+        # absent in older configs -> 0.1 (see GEMpRFAnalysis.cut_low_coverage_grid_points)
+        cls.default_spatial_grid.setdefault("min_coverage", 0.1)
 
         # default sigmas
         cls.default_sigmas = cls.parse_attrs(cls.search_space.get("default_sigmas"), {
