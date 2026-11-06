@@ -19,6 +19,12 @@ fixed-paths (non-BIDS) config, then check the written estimates. Two guards:
      0.2.0 also changed the stored values themselves: estimates are no longer rounded to 4 decimals
      and sigma is stored as a magnitude, so a benchmark from any earlier version cannot match.
 
+     Re-pinned on 2026-11-06 for the refine trust region (<refine_fitting trust_region_steps="1"/>):
+     exactly 28 of the 5000 vertices changed (by 0.23 deg median, 0.64 max), all of them vertices whose
+     quadratic step the trust region shortened; the other 4972 are identical, no changed vertex has a
+     lower R2, and the mean estimate is unchanged to 1e-3. The change was predicted vertex by vertex on
+     CPU before the GPU run and is justified by the simulation baseline (gem/tests/sim).
+
      Note the reduced coverage: `modelpred` is written as [None] in this configuration, and the
      comparison only checks keys present in both files, so the predicted timecourses are no longer
      guarded -- only the six fitted parameters.
@@ -120,7 +126,7 @@ class GemAnalysisTests(unittest.TestCase):
 
         benchmark = os.path.join(
             self.data_dir,
-            "2026-08-26_sub-001_ses-3n2_task-prf_acq-normal_run-01_estimates_[gem-benchmark_51x51x8].json")
+            "2026-11-06_sub-001_ses-3n2_task-prf_acq-normal_run-01_estimates_[gem-benchmark_51x51x8].json")
         new_results = EstimationsUtils.get_estimation_data(filepath=self._result_json())
         benchmark_results = EstimationsUtils.get_estimation_data(filepath=benchmark)
 

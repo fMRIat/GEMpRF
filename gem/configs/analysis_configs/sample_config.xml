@@ -7,7 +7,7 @@
 -->
 
 <root version="0.2.1">
-  <refine_fitting enable="True" refinefit_on_gpu="True"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available -->
+  <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off -->
 
   <!-- Stimulus data -->
   <stimulus comment="Only in Nifti Format">

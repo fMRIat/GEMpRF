@@ -6,8 +6,8 @@ relative to it:
 
 * ``on_grid``: exactly on grid points (a correct grid search must return them exactly, noise-free);
 * ``off_grid``: uniformly inside grid cells, away from the cell edges (tests the refine);
-* ``hard_cases``: per model, the regimes that break fits (resolution floor, aperture edge,
-  degenerate surround/exponent/normalisation, near-isotropic ellipses, theta wrap-around).
+* ``hard_cases``: the regimes that break fits (sigma below/above the grid, centres at or past the
+  aperture edge).
 
 Everything is generated from a seed; nothing is stored.
 """
@@ -22,7 +22,6 @@ from . import reference as ref
 class GridSpec:
     axes: dict                      # name -> 1-D array, in the model's parameter order
     valid: object = None            # callable(points (n, d)) -> bool mask, or None
-    periodic: tuple = ()            # names of periodic axes (period = full axis span + one step)
 
     @property
     def names(self):
@@ -55,28 +54,8 @@ def gem_gaussian_grid(radius=13.5, n_xy=51, sigmas=np.linspace(0.5, 5.0, 8)):
 
 
 def default_grid(model, radius=13.5, n_xy=51):
-    xy = np.linspace(-radius, radius, n_xy)
     if model == "gaussian_2d":
         return gem_gaussian_grid(radius, n_xy)
-    if model == "gaussian_1d":
-        return GridSpec({"mu": np.linspace(-radius, radius, 49), "sigma": np.geomspace(0.25, 2 * radius, 30)})
-    if model == "elliptical":
-        thetas = np.arange(6) * np.pi / 6
-        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_major": np.linspace(0.5, 5.0, 8),
-                         "sigma_minor": np.linspace(0.5, 5.0, 8), "theta": thetas},
-                        valid=lambda p: disc(radius)(p) & (p[:, 3] <= p[:, 2]), periodic=("theta",))
-    if model == "dog":
-        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_center": np.linspace(0.5, 5.0, 8),
-                         "sigma_surround": np.geomspace(1.0, 20.0, 10)},
-                        valid=lambda p: disc(radius)(p) & (p[:, 3] > 1.2 * p[:, 2]))
-    if model == "css":
-        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma": np.linspace(0.5, 5.0, 8),
-                         "n": np.array([0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0])}, valid=disc(radius))
-    if model == "dn":
-        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_activation": np.linspace(0.5, 5.0, 8),
-                         "sigma_normalization": np.geomspace(1.0, 20.0, 8),
-                         "C": np.geomspace(0.01, 10.0, 8)},
-                        valid=lambda p: disc(radius)(p) & (p[:, 3] > p[:, 2]))
     raise KeyError(model)
 
 
@@ -119,56 +98,24 @@ def off_grid(grid: GridSpec, n, rng, within=None, margin=0.15):
 
 def hard_cases(model, stim_radius=10.0):
     """Named hand-picked truth sets for the regimes that break fits. Returns {name: (params, amplitudes)}."""
+    if model != "gaussian_2d":
+        raise KeyError(model)
     r = stim_radius
-    cases = {}
-    if model in ("gaussian_2d", "css", "dog", "dn", "elliptical"):
-        edge = np.array([[r * 0.95, 0.0], [0.0, -r], [r * 0.75, r * 0.75], [r * 1.15, 0.0]])
-    if model == "gaussian_2d":
-        cases["small_sigma"] = (np.array([[2.0, 1.0, 0.25], [-4.0, 3.0, 0.35]]), [[1.0]])
-        cases["aperture_edge"] = (np.c_[edge, np.full(len(edge), 1.0)], [[1.0]])
-        cases["large_sigma"] = (np.array([[0.0, 0.0, 8.0], [3.0, -2.0, 6.0]]), [[1.0]])
-    elif model == "gaussian_1d":
-        cases["edge"] = (np.array([[r * 0.95, 1.0], [-r, 0.5]]), [[1.0]])
-        cases["small_sigma"] = (np.array([[1.0, 0.3]]), [[1.0]])
-    elif model == "elliptical":
-        cases["near_isotropic"] = (np.array([[2.0, 1.0, 1.05, 1.0, 0.7], [-3.0, 2.0, 2.0, 1.9, 2.0]]), [[1.0]])
-        cases["theta_wrap"] = (np.array([[1.0, -1.0, 3.0, 1.0, 0.05], [1.0, -1.0, 3.0, 1.0, np.pi - 0.05]]), [[1.0]])
-        cases["strongly_elongated"] = (np.array([[0.0, 3.0, 4.0, 0.7, 1.0]]), [[1.0]])
-    elif model == "dog":
-        cases["surround_close"] = (np.array([[2.0, 1.0, 1.0, 1.3]]), [[1.0, 0.5]])
-        cases["huge_surround"] = (np.array([[2.0, 1.0, 1.0, 18.0]]), [[1.0, 0.05]])
-        cases["no_surround"] = (np.array([[2.0, 1.0, 1.0, 5.0]]), [[1.0, 0.0]])
-        cases["positive_surround"] = (np.array([[2.0, 1.0, 1.0, 5.0]]), [[1.0, -0.2]])   # violates DoG sign
-    elif model == "css":
-        cases["n_one"] = (np.array([[2.0, 1.0, 1.0, 1.0]]), [[1.0]])
-        cases["strong_compression"] = (np.array([[2.0, 1.0, 1.0, 0.1], [-3.0, 0.0, 2.5, 0.15]]), [[1.0]])
-        cases["aperture_edge"] = (np.c_[edge, np.full(len(edge), 1.0), np.full(len(edge), 0.5)], [[1.0]])
-    elif model == "dn":
-        cases["C_small"] = (np.array([[2.0, 1.0, 1.0, 5.0, 0.001]]), [[1.0, 0.5]])
-        cases["strong_norm"] = (np.array([[2.0, 1.0, 1.0, 5.0, 3.0]]), [[1.0, 0.5]])
-        cases["no_B"] = (np.array([[2.0, 1.0, 1.0, 5.0, 0.5]]), [[1.0, 0.0]])
-    return cases
+    edge = np.array([[r * 0.95, 0.0], [0.0, -r], [r * 0.75, r * 0.75], [r * 1.15, 0.0]])
+    return {
+        "small_sigma": (np.array([[2.0, 1.0, 0.25], [-4.0, 3.0, 0.35]]), [[1.0]]),
+        "aperture_edge": (np.c_[edge, np.full(len(edge), 1.0)], [[1.0]]),
+        "large_sigma": (np.array([[0.0, 0.0, 8.0], [3.0, -2.0, 6.0]]), [[1.0]]),
+    }
 
 
 def default_amplitudes(model):
-    return {"dog": [1.0, 0.3], "dn": [1.0, 0.5]}.get(model, [1.0])
+    return [1.0]
 
 
 # --------------------------------------------------------------------------------------------------
 # Stimuli
 # --------------------------------------------------------------------------------------------------
-
-def bar_stimulus_1d(n_points=101, n_frames=160, radius=10.0, bar_width=2.0, TR=1.0):
-    """A 1-D sweeping bar (four sweeps, alternating direction, blanks in between) on [-radius, radius]."""
-    axis = np.linspace(-radius, radius, n_points)
-    frames = np.zeros((n_points, n_frames))
-    sweep = n_frames // 5
-    for k in range(4):
-        centers = np.linspace(-radius, radius, sweep)[:: (1 if k % 2 == 0 else -1)]
-        for i, c in enumerate(centers):
-            frames[np.abs(axis - c) <= bar_width / 2, k * (sweep + sweep // 4) + i] = 1.0
-    return ref.RefStimulus(frames=frames, TR=TR, axis=axis)
-
 
 def bar_stimulus_2d(size=51, n_frames=120, radius=10.0, bar_width=2.5, TR=1.0):
     """A small synthetic 2-D bar stimulus (4 directions) inside a disc aperture, for CPU tests."""

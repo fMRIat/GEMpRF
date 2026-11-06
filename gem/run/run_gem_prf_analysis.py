@@ -53,6 +53,8 @@ from gem.tools.json_file_operations import JsonMgr
 from gem.tools.result_file_writer import ResultFileWriter
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 from gem.utils.logger import Logger
+from gem.core.quadratic_refine import trust_region_clip
+from gem.core.coverage import stimulus_coverage
 from gem.utils.gem_errors import InputFileMissingError
 from gem.utils.stimulus_timing import validate_stimulus_timing
 from gem.utils.phase_timer import PhaseTimer
@@ -308,7 +310,50 @@ class GEMpRFAnalysis:
         return refined_S_cpu
 
     @classmethod
-    def get_valid_refined_data(cls, refined_matching_results_XY, Y_signals_gpu, O_gpu, prf_model, stimulus, coarse_e,  best_fit_proj , coarse_pRF_estimations, cfg, grid_steps):
+    def compute_stimulus_coverage(cls, params_xy_host, stimuli):
+        """Per-vertex ``stimulus_coverage`` (gem.core.coverage) for the final estimates, or None.
+
+        ``stimuli`` is one Stimulus or a list (concatenated runs: a pixel counts as stimulated if any of
+        the runs' stimuli reaches it). Computed on the host with a separable matrix product, so it adds
+        no GPU memory. Auxiliary output: a failure here is reported and skipped, never fatal.
+        """
+        try:
+            stimuli = stimuli if isinstance(stimuli, (list, tuple)) else [stimuli]
+            stimulated = np.zeros(stimuli[0].resampled_data.shape[:2], dtype=bool)
+            for stim in stimuli:
+                stimulated |= np.any(np.asarray(stim.resampled_data) != 0, axis=2)
+            return stimulus_coverage(np.asarray(params_xy_host), stimuli[0].x_range_cpu, stimuli[0].y_range_cpu, stimulated)
+        except Exception as exc:  # noqa: BLE001 -- auxiliary output must not abort the analysis
+            Logger.print_yellow_message(f"stimulus_coverage not written: {exc}", print_file_name=False)
+            return None
+
+    @classmethod
+    def apply_trust_region(cls, refined_XY, coarse_XY, grid_steps, cfg, grid_bounds=None):
+        """Shorten refined steps longer than ``cfg.refine_trust_region_steps`` grid steps (0 = off).
+
+        Applied to the raw quadratic solution, before the sigma magnitude, the worse-error test and the
+        grid fallback, in both the individual and the concatenated path. ``grid_bounds`` = (min, max) per
+        parameter of the search grid: steps outward from the grid's edge are not limited (see
+        gem.core.quadratic_refine.trust_region_clip for both rules and the measurement behind them).
+        """
+        radius = float(getattr(cfg, "refine_trust_region_steps", 1.0) or 0.0)
+        if radius <= 0:
+            return refined_XY
+        lo, hi = (None, None) if grid_bounds is None else grid_bounds
+        clipped_XY, _ = trust_region_clip(coarse_XY, refined_XY, np.asarray(grid_steps, dtype=np.float64), radius,
+                                          grid_min=lo, grid_max=hi)
+        return clipped_XY
+
+    @classmethod
+    def grid_bounds(cls, prf_space):
+        """(min, max) of every parameter over the search grid's points (host arrays)."""
+        points = prf_space.multi_dim_points_cpu
+        return points.min(axis=0), points.max(axis=0)
+
+    @classmethod
+    def get_valid_refined_data(cls, refined_matching_results_XY, Y_signals_gpu, O_gpu, prf_model, stimulus, coarse_e,  best_fit_proj , coarse_pRF_estimations, cfg, grid_steps, grid_bounds=None):
+        refined_matching_results_XY = cls.apply_trust_region(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, cfg, grid_bounds)
+
         # refined S batches
         refined_S_batches_gpu = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=cp.asnumpy(refined_matching_results_XY), points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=GaussianModelParams.NONE, cfg=cfg)
 
@@ -570,6 +615,7 @@ class GEMpRFAnalysis:
 
         # per-dimension grid spacing (cached on prf_space) and per-run fallback counters
         grid_steps = prf_space.get_grid_steps()
+        grid_bounds = cls.grid_bounds(prf_space)  # trust region: no limit outward from the grid edge
         grid_fallback_stats = {key: 0 for key in ("total", "worse_error", "nan_refined",
                                                   "x_too_far", "y_too_far", "sigma_too_far",
                                                   "zero_signal", "on_grid")}
@@ -643,7 +689,8 @@ class GEMpRFAnalysis:
                                                                                               best_fit_proj=best_fit_proj,
                                                                                               coarse_pRF_estimations=coarse_pRF_estimations,
                                                                                               cfg=cfg,
-                                                                                              grid_steps=grid_steps)
+                                                                                              grid_steps=grid_steps,
+                                                                                              grid_bounds=grid_bounds)
                 for key in grid_fallback_stats:
                     grid_fallback_stats[key] += batch_fallback_stats[key]
             else:
@@ -961,6 +1008,8 @@ class GEMpRFAnalysis:
                 # parameter-based fallback (nan / too-far) applied before signal synthesis,
                 # so reverted vertices get the correct grid-point timecourse below.
                 coarse_pRF_estimations = (prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_gpu)[isResultOnGPU][best_fit_proj]
+                refined_matching_results_XY = cls.apply_trust_region(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, cfg,
+                                                                     cls.grid_bounds(prf_space))
                 refined_matching_results_XY, batch_fallback_stats, batch_fallback_records = cls.apply_grid_fallback(refined_matching_results_XY, coarse_pRF_estimations, grid_steps)
                 for key in block_fallback_stats:
                     block_fallback_stats[key] += batch_fallback_stats[key]
@@ -1024,9 +1073,11 @@ class GEMpRFAnalysis:
                                                                 num_params=int(np.asarray(grid_steps).shape[0]))
 
         # Write the full results of the current concatenation block to file
+        block_params_xy = np.concatenate(estimate_parts, axis=0)
+        coverage = cls.compute_stimulus_coverage(block_params_xy, [d.stimulus for d in task_specific_data_dict.values()])
         ResultFileWriter.write(
             filepath=concatenate_block_info.concatenation_result_filepath,
-            params_xy=np.concatenate(estimate_parts, axis=0),
+            params_xy=block_params_xy,
             r2=np.concatenate(r2_parts),
             cfg=cfg,
             input_filepaths=concatenate_block_info.filepaths_to_be_concatenated,
@@ -1035,6 +1086,7 @@ class GEMpRFAnalysis:
             duration_sec=time.time() - start_time,
             grid_steps=grid_steps,
             grid_fallback_records=block_fallback_records,
+            extra_params=None if coverage is None else {"stimulus_coverage": coverage},
         )
 
         Logger.print_green_message(f"Results written to file: {concatenate_block_info.concatenation_result_filepath}", print_file_name=False)
@@ -1172,9 +1224,11 @@ class GEMpRFAnalysis:
                 _t_write = time.time()
                 # ResultFileWriter is deliberately numpy-only (it must not import anything that pulls
                 # in cupy), and these come back on the device whenever the refinement ran on the GPU.
+                params_xy_host = cp.asnumpy(valid_refined_prf_points_XY)
+                coverage = GEMpRFAnalysis.compute_stimulus_coverage(params_xy_host, stimulus)
                 ResultFileWriter.write(
                     filepath=result_filepaths_list[data_idx],
-                    params_xy=cp.asnumpy(valid_refined_prf_points_XY),
+                    params_xy=params_xy_host,
                     r2=cp.asnumpy(r2_results),
                     cfg=cfg,
                     input_filepaths=[measured_data_filepath],
@@ -1183,6 +1237,7 @@ class GEMpRFAnalysis:
                     duration_sec=time.time() - start_time,
                     grid_steps=grid_steps,
                     grid_fallback_records=grid_fallback_records,
+                    extra_params=None if coverage is None else {"stimulus_coverage": coverage},
                 )
                 timer.add("result write", time.time() - _t_write)
                 timer.report()

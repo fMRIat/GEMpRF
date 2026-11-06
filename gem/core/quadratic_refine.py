@@ -135,6 +135,42 @@ def solve(points, values, gradients, mask=None, center=None, damping=0.0, xp=Non
     return dict(theta=theta, A=A, b=b, c=c, value=value, is_maximum=is_max, coef=coef)
 
 
+def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=None):
+    """Shorten each step ``theta - start`` so that no parameter moves more than ``radius`` grid steps.
+
+    The quadratic is fitted to the grid neighbours, i.e. within +-1 step of the winner; beyond that it
+    is an extrapolation. Scaling the whole step (direction kept) back to the box of ``radius`` steps
+    instead of accepting or reverting the extrapolated point measurably improves the fine fit (CPU study
+    and GPU A/B of 2026-11-06, `.claude/multiparam-models-findings.md`: lower RMSE and fewer reverts at the
+    aperture edge and at low CNR, interior unchanged or better). ``radius <= 0`` disables the clip.
+
+    Grid boundary: a winner on the outermost grid value of an axis has no neighbour beyond it, so a step
+    outward from there is extrapolation by construction and the only way to reach a truth outside the
+    grid range (e.g. sigma above the largest grid sigma). If ``grid_min`` / ``grid_max`` are given, such
+    outward components are not limited (inward ones are).
+
+    start, theta : (B, d) arrays (NumPy or CuPy); steps : (d,) grid step per parameter, axes with a step
+    of 0 (a fixed parameter) are not constrained; grid_min, grid_max : (d,) or None. NaN steps stay NaN
+    (and are reverted downstream). Returns (clipped theta, bool mask of the clipped rows).
+    """
+    xp = array_namespace(start, theta)
+    if radius is None or radius <= 0:
+        return theta, xp.zeros(theta.shape[0], dtype=bool)
+    steps = xp.asarray(steps, dtype=xp.float64)
+    delta = theta - start
+    scale = xp.broadcast_to(xp.where(steps > 0, steps * radius, xp.inf), delta.shape)
+    if grid_min is not None and grid_max is not None:
+        tol = 1e-9 * xp.where(steps > 0, steps, 1.0)
+        at_max = xp.abs(start - xp.asarray(grid_max, dtype=xp.float64)) <= tol
+        at_min = xp.abs(start - xp.asarray(grid_min, dtype=xp.float64)) <= tol
+        outward = (at_max & (delta > 0)) | (at_min & (delta < 0))
+        scale = xp.where(outward, xp.inf, scale)
+    reach = xp.max(xp.abs(delta) / scale, axis=1)
+    clipped = reach > 1.0
+    alpha = xp.where(clipped, 1.0 / xp.where(clipped, reach, 1.0), 1.0)
+    return start + alpha[:, None] * (theta - start), clipped
+
+
 def clip_step(start, theta, max_alpha):
     """Shorten ``theta - start`` to ``start + min(1, max_alpha) * (theta - start)`` (feasible-region clip).
 

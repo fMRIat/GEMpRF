@@ -15,7 +15,7 @@ class ResultFileWriter:
 
     @classmethod
     def write(cls, filepath, params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type, duration_sec,
-              modelpred=None, grid_steps=None, grid_fallback_records=None):
+              modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None):
         """Write one analysis result in whichever format the config asked for.
 
         ``params_xy`` is (num_vertices, 3) -- Centerx0, Centery0, sigma -- and ``r2`` is (num_vertices,).
@@ -25,6 +25,10 @@ class ResultFileWriter:
         The per-vertex dict records exist only to be serialised as JSON, so they are built in that
         branch alone: HDF5 stores columns, and turning the arrays into 141k dicts just to take them
         apart again was both slower and the wrong layering.
+
+        ``extra_params`` (optional) maps a dataset name to a (num_vertices,) host array written next to the
+        standard fields in /parameters (e.g. ``stimulus_coverage``). HDF5 only; the JSON record shape is
+        unchanged.
         """
         fmt = (cfg.results or {}).get('output_format', 'hdf5')
         base = os.path.splitext(filepath)[0]
@@ -33,7 +37,7 @@ class ResultFileWriter:
         else:  # 'hdf5' or 'h5'
             cls.write_h5(base + '.h5', params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type,
                          duration_sec, modelpred=modelpred, grid_steps=grid_steps,
-                         grid_fallback_records=grid_fallback_records)
+                         grid_fallback_records=grid_fallback_records, extra_params=extra_params)
 
     @classmethod
     def build_estimate_records(cls, params_xy, r2, modelpred=None):
@@ -78,7 +82,7 @@ class ResultFileWriter:
 
     @classmethod
     def write_h5(cls, filepath, params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type, duration_sec,
-                 modelpred=None, grid_steps=None, grid_fallback_records=None):
+                 modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None):
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
         # Straight from the fit's arrays. Column 2 is sigma; it is already a magnitude by the time it
@@ -108,6 +112,8 @@ class ResultFileWriter:
             pg.create_dataset('R2',        data=r2)
             if has_modelpred:
                 pg.create_dataset('modelpred', data=np.asarray(modelpred, dtype=np.float32))
+            for name, values in (extra_params or {}).items():
+                pg.create_dataset(name, data=np.asarray(values, dtype=np.float32).ravel())
 
             # --- metadata/analysis ---
             ag = f.create_group('metadata/analysis')

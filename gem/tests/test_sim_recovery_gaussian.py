@@ -109,6 +109,16 @@ def test_noise_free_off_grid_is_recovered_to_sub_step_accuracy(report):
         assert v["rmse_steps"] < 0.25, (name, v)
 
 
+def test_stimulus_coverage_is_written_and_flags_the_misses(report):
+    """Noise-free off-grid: estimates with coverage >= 0.8 almost never miss (CPU study: <= 1%), estimates
+    below it often do -- coverage is a usable per-vertex reliability measure."""
+    m = _one(report, "off_grid", np.inf)
+    assert "coverage" in m, "stimulus_coverage missing from the HDF5 result"
+    c = m["coverage"]
+    assert c["miss_rate_high"] <= 0.05, c
+    assert c["miss_rate_low"] > 2 * c["miss_rate_high"], c
+
+
 def test_no_regression_against_frozen_baseline(report):
     if not os.path.exists(BASELINE):
         pytest.skip(f"no frozen baseline at {BASELINE} (record one with GEM_SIM_RECORD_BASELINE=1)")

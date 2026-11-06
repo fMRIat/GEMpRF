@@ -66,12 +66,12 @@
         ]
     },
     {
-        "Centerx0": 2.8649,
-        "Centery0": 1.741,
+        "Centerx0": 2.8367,
+        "Centery0": 1.7203,
         "Theta": 0.0,
-        "sigmaMajor": 1.2752,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5934,
+        "R2": 0.5936,
         "modelpred": [
             null
         ]
@@ -1287,12 +1287,12 @@
         ]
     },
     {
-        "Centerx0": 2.7,
-        "Centery0": 1.62,
+        "Centerx0": 2.749,
+        "Centery0": 1.6073,
         "Theta": 0.0,
-        "sigmaMajor": 0.5,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5318,
+        "R2": 0.532,
         "modelpred": [
             null
         ]
@@ -5808,12 +5808,12 @@
         ]
     },
     {
-        "Centerx0": 2.7,
-        "Centery0": 1.62,
+        "Centerx0": 2.8113,
+        "Centery0": 1.7579,
         "Theta": 0.0,
-        "sigmaMajor": 0.5,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6271,
+        "R2": 0.6297,
         "modelpred": [
             null
         ]
@@ -7579,10 +7579,10 @@
         ]
     },
     {
-        "Centerx0": 2.9639,
-        "Centery0": 1.6084,
+        "Centerx0": 2.9512,
+        "Centery0": 1.6089,
         "Theta": 0.0,
-        "sigmaMajor": 1.1754,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
         "R2": 0.5788,
         "modelpred": [
@@ -9680,10 +9680,10 @@
         ]
     },
     {
-        "Centerx0": 2.943,
-        "Centery0": 1.8742,
+        "Centerx0": 2.9425,
+        "Centery0": 1.8737,
         "Theta": 0.0,
-        "sigmaMajor": 0.4986,
+        "sigmaMajor": 0.5,
         "sigmaMinor": 0.0,
         "R2": 0.6171,
         "modelpred": [
@@ -10274,12 +10274,12 @@
         ]
     },
     {
-        "Centerx0": 2.8588,
-        "Centery0": 1.7906,
+        "Centerx0": 2.8144,
+        "Centery0": 1.7428,
         "Theta": 0.0,
-        "sigmaMajor": 1.3928,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6462,
+        "R2": 0.6466,
         "modelpred": [
             null
         ]
@@ -14333,10 +14333,10 @@
         ]
     },
     {
-        "Centerx0": 2.9639,
-        "Centery0": 1.6084,
+        "Centerx0": 2.9512,
+        "Centery0": 1.6089,
         "Theta": 0.0,
-        "sigmaMajor": 1.1754,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
         "R2": 0.5788,
         "modelpred": [
@@ -16379,12 +16379,12 @@
         ]
     },
     {
-        "Centerx0": 2.9339,
-        "Centery0": 1.7613,
+        "Centerx0": 2.8819,
+        "Centery0": 1.7299,
         "Theta": 0.0,
-        "sigmaMajor": 1.3266,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6278,
+        "R2": 0.6281,
         "modelpred": [
             null
         ]
@@ -17292,12 +17292,12 @@
         ]
     },
     {
-        "Centerx0": 2.5786,
-        "Centery0": 1.8407,
+        "Centerx0": 2.5877,
+        "Centery0": 1.8241,
         "Theta": 0.0,
-        "sigmaMajor": 1.1951,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.529,
+        "R2": 0.5291,
         "modelpred": [
             null
         ]
@@ -19173,12 +19173,12 @@
         ]
     },
     {
-        "Centerx0": 3.2598,
-        "Centery0": 1.8615,
+        "Centerx0": 3.255,
+        "Centery0": 1.8031,
         "Theta": 0.0,
-        "sigmaMajor": 1.3478,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5685,
+        "R2": 0.5687,
         "modelpred": [
             null
         ]
@@ -22473,12 +22473,12 @@
         ]
     },
     {
-        "Centerx0": 2.7,
-        "Centery0": 2.16,
+        "Centerx0": 2.7452,
+        "Centery0": 2.2624,
         "Theta": 0.0,
-        "sigmaMajor": 0.5,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5499,
+        "R2": 0.5505,
         "modelpred": [
             null
         ]
@@ -24145,12 +24145,12 @@
         ]
     },
     {
-        "Centerx0": 2.9738,
-        "Centery0": 1.6987,
+        "Centerx0": 2.8734,
+        "Centery0": 1.6698,
         "Theta": 0.0,
-        "sigmaMajor": 1.5154,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5576,
+        "R2": 0.5581,
         "modelpred": [
             null
         ]
@@ -26246,12 +26246,12 @@
         ]
     },
     {
-        "Centerx0": 2.5266,
-        "Centery0": 1.7275,
+        "Centerx0": 2.5547,
+        "Centery0": 1.7101,
         "Theta": 0.0,
-        "sigmaMajor": 1.2671,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5436,
+        "R2": 0.5437,
         "modelpred": [
             null
         ]
@@ -29964,10 +29964,10 @@
         ]
     },
     {
-        "Centerx0": 2.943,
-        "Centery0": 1.8742,
+        "Centerx0": 2.9425,
+        "Centery0": 1.8737,
         "Theta": 0.0,
-        "sigmaMajor": 0.4986,
+        "sigmaMajor": 0.5,
         "sigmaMinor": 0.0,
         "R2": 0.6171,
         "modelpred": [
@@ -30547,12 +30547,12 @@
         ]
     },
     {
-        "Centerx0": 2.8588,
-        "Centery0": 1.7906,
+        "Centerx0": 2.8144,
+        "Centery0": 1.7428,
         "Theta": 0.0,
-        "sigmaMajor": 1.3928,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6462,
+        "R2": 0.6466,
         "modelpred": [
             null
         ]
@@ -30877,12 +30877,12 @@
         ]
     },
     {
-        "Centerx0": 2.9738,
-        "Centery0": 1.6987,
+        "Centerx0": 2.8734,
+        "Centery0": 1.6698,
         "Theta": 0.0,
-        "sigmaMajor": 1.5154,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5576,
+        "R2": 0.5581,
         "modelpred": [
             null
         ]
@@ -37323,12 +37323,12 @@
         ]
     },
     {
-        "Centerx0": 2.8588,
-        "Centery0": 1.7906,
+        "Centerx0": 2.8144,
+        "Centery0": 1.7428,
         "Theta": 0.0,
-        "sigmaMajor": 1.3928,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6462,
+        "R2": 0.6466,
         "modelpred": [
             null
         ]
@@ -39600,12 +39600,12 @@
         ]
     },
     {
-        "Centerx0": 2.7,
-        "Centery0": 1.62,
+        "Centerx0": 2.8113,
+        "Centery0": 1.7579,
         "Theta": 0.0,
-        "sigmaMajor": 0.5,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6271,
+        "R2": 0.6297,
         "modelpred": [
             null
         ]
@@ -41184,12 +41184,12 @@
         ]
     },
     {
-        "Centerx0": 2.995,
-        "Centery0": 1.8889,
+        "Centerx0": 2.8628,
+        "Centery0": 1.7683,
         "Theta": 0.0,
-        "sigmaMajor": 1.6654,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6289,
+        "R2": 0.6302,
         "modelpred": [
             null
         ]
@@ -43384,12 +43384,12 @@
         ]
     },
     {
-        "Centerx0": 2.9339,
-        "Centery0": 1.7613,
+        "Centerx0": 2.8819,
+        "Centery0": 1.7299,
         "Theta": 0.0,
-        "sigmaMajor": 1.3266,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6278,
+        "R2": 0.6281,
         "modelpred": [
             null
         ]
@@ -44033,12 +44033,12 @@
         ]
     },
     {
-        "Centerx0": 2.8588,
-        "Centery0": 1.7906,
+        "Centerx0": 2.8144,
+        "Centery0": 1.7428,
         "Theta": 0.0,
-        "sigmaMajor": 1.3928,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6462,
+        "R2": 0.6466,
         "modelpred": [
             null
         ]
@@ -44286,12 +44286,12 @@
         ]
     },
     {
-        "Centerx0": 2.5786,
-        "Centery0": 1.8407,
+        "Centerx0": 2.5877,
+        "Centery0": 1.8241,
         "Theta": 0.0,
-        "sigmaMajor": 1.1951,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.529,
+        "R2": 0.5291,
         "modelpred": [
             null
         ]
@@ -44363,12 +44363,12 @@
         ]
     },
     {
-        "Centerx0": 2.9738,
-        "Centery0": 1.6987,
+        "Centerx0": 2.8734,
+        "Centery0": 1.6698,
         "Theta": 0.0,
-        "sigmaMajor": 1.5154,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5576,
+        "R2": 0.5581,
         "modelpred": [
             null
         ]
@@ -46145,12 +46145,12 @@
         ]
     },
     {
-        "Centerx0": 3.2598,
-        "Centery0": 1.8615,
+        "Centerx0": 3.255,
+        "Centery0": 1.8031,
         "Theta": 0.0,
-        "sigmaMajor": 1.3478,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5685,
+        "R2": 0.5687,
         "modelpred": [
             null
         ]
@@ -47872,12 +47872,12 @@
         ]
     },
     {
-        "Centerx0": 2.995,
-        "Centery0": 1.8889,
+        "Centerx0": 2.8628,
+        "Centery0": 1.7683,
         "Theta": 0.0,
-        "sigmaMajor": 1.6654,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6289,
+        "R2": 0.6302,
         "modelpred": [
             null
         ]
@@ -47960,10 +47960,10 @@
         ]
     },
     {
-        "Centerx0": 2.7184,
-        "Centery0": 1.936,
+        "Centerx0": 2.7172,
+        "Centery0": 1.9501,
         "Theta": 0.0,
-        "sigmaMajor": 1.1862,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
         "R2": 0.5757,
         "modelpred": [
@@ -50809,12 +50809,12 @@
         ]
     },
     {
-        "Centerx0": 2.8588,
-        "Centery0": 1.7906,
+        "Centerx0": 2.8144,
+        "Centery0": 1.7428,
         "Theta": 0.0,
-        "sigmaMajor": 1.3928,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.6462,
+        "R2": 0.6466,
         "modelpred": [
             null
         ]
@@ -52943,12 +52943,12 @@
         ]
     },
     {
-        "Centerx0": 3.2598,
-        "Centery0": 1.8615,
+        "Centerx0": 3.255,
+        "Centery0": 1.8031,
         "Theta": 0.0,
-        "sigmaMajor": 1.3478,
+        "sigmaMajor": 1.1429,
         "sigmaMinor": 0.0,
-        "R2": 0.5685,
+        "R2": 0.5687,
         "modelpred": [
             null
         ]

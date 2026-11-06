@@ -25,6 +25,9 @@ ESTIMATE_FIELDS = {
     "gaussian_2d": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor"},
 }
 
+#: coverage below this marks an estimate as weakly identifiable (gem.core.coverage)
+COVERAGE_THRESHOLD = 0.8
+
 NOISE_FREE_TOL = dict(rmse_steps=0.02, within_half_step=0.005)
 
 
@@ -113,6 +116,15 @@ def dataset_metrics(truth, est):
     m["interior"] = _block(P[inner], E[inner], steps, names, reverted[inner])
     m["edge"] = _block(P[~inner], E[~inner], steps, names, reverted[~inner])
 
+    cov = est.get("stimulus_coverage")
+    if cov is not None:
+        cov = np.asarray(cov[:n], dtype=np.float64)
+        miss = np.any(np.abs(E - P) > 0.5 * steps, axis=1)
+        low = cov < COVERAGE_THRESHOLD
+        m["coverage"] = dict(threshold=COVERAGE_THRESHOLD, frac_low=float(low.mean()),
+                             miss_rate_high=float(miss[~low].mean()) if (~low).any() else float("nan"),
+                             miss_rate_low=float(miss[low].mean()) if low.any() else float("nan"))
+
     r2 = est.get("R2")
     if r2 is not None:
         r2 = r2[:n]
@@ -157,6 +169,9 @@ def print_report(report):
                 continue
             cells = " ".join(f"{p}={v['rmse_steps']:.3f}(b{v['bias'] / v['step']:+.2f})" for p, v in b["params"].items())
             tail = f"  R2med={r2:.3f} revert={m['fallback']['total']}" if sub == "all" else f"  revert={b.get('reverted', 0)}"
+            if sub == "all" and "coverage" in m:
+                c = m["coverage"]
+                tail += f"  cov<{c['threshold']:g}: {c['frac_low']:.2f} (miss {c['miss_rate_low']:.2f} vs {c['miss_rate_high']:.2f})"
             print(f"{name if sub == 'all' else '':52s} {sub:8s} {b['n']:4d} {b['within_half_step']:7.3f}  {cells}{tail}")
 
 

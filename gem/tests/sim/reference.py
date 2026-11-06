@@ -1,7 +1,8 @@
-"""Independent NumPy reference for pRF forward models.
+"""Independent NumPy reference for the 2-D Gaussian pRF forward model.
 
 Nothing here imports `gem`. The conventions below are GEM's, re-implemented from their definitions, so
-that a noise-free timecourse generated here is exactly representable by GEM's model of the same kind:
+that a noise-free timecourse generated here is exactly representable by GEM's model (checked on the GPU by
+test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
 
 * Visual field: the stimulus array is (rows, cols, frames). Row ``r`` sits at
   ``y = linspace(-vf, vf, rows)[r]`` and column ``c`` at ``x = linspace(-vf, vf, cols)[c]``, with
@@ -14,50 +15,15 @@ that a noise-free timecourse generated here is exactly representable by GEM's mo
 * Nuisance: ``2*nDCT + 1`` cosines ``cos(f * linspace(0, 2pi, T))`` for ``f = 0, 0.5, ..., nDCT``,
   orthonormalised by QR. GEM projects them out of model signals and data.
 
-Models (parameter names follow prfmodel, see `.claude/prfmodel-integration-notes.md`):
-
-=============  ==================================================  ==============================
-model          nonlinear parameters                                linear parameters
-=============  ==================================================  ==============================
-gaussian_2d    mu_x, mu_y, sigma                                   amplitude
-gaussian_1d    mu, sigma                                           amplitude
-elliptical     mu_x, mu_y, sigma_major, sigma_minor, theta         amplitude
-dog            mu_x, mu_y, sigma_center, sigma_surround            amplitude_center, amplitude_surround
-css            mu_x, mu_y, sigma, n                                amplitude
-dn             mu_x, mu_y, sigma_activation, sigma_normalization,  A, B
-               C
-=============  ==================================================  ==============================
-
-* elliptical: ``theta`` is the angle of the major axis from +x towards +y, period pi.
-* dog: neural = amplitude_center * u(sigma_center) - amplitude_surround * u(sigma_surround); a
-  suppressive surround has a positive ``amplitude_surround``.
-* css: neural = amplitude * max(u, 0) ** n (compression before the HRF).
-* dn: the reduced divisive-normalisation form. With a=A*d, b=B*d, c=C*d it equals Aqil et al. (2021)
-  ``(a u1 + b) / (c u2 + d) - b / d``; see `dn_reduced_from_abcd`.
-
-where ``u(.) = sum over pixels of weight * stimulus`` is the neural drive of one Gaussian.
+Parameter names follow prfmodel (``mu_x, mu_y, sigma`` + linear ``amplitude``). Further models (1-D,
+elliptical, DoG, CSS, DN) existed in commit ab190d1 and are re-added with the step that implements them.
 """
 from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import special
 
-
-# --------------------------------------------------------------------------------------------------
-# Model table
-# --------------------------------------------------------------------------------------------------
-
-MODELS = {
-    "gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
-    "gaussian_1d": (("mu", "sigma"), ("amplitude",)),
-    "elliptical": (("mu_x", "mu_y", "sigma_major", "sigma_minor", "theta"), ("amplitude",)),
-    "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround")),
-    "css": (("mu_x", "mu_y", "sigma", "n"), ("amplitude",)),
-    "dn": (("mu_x", "mu_y", "sigma_activation", "sigma_normalization", "C"), ("A", "B")),
-}
-
-#: models whose prediction is linear in the stimulus (the HRF may be applied to the stimulus first)
-STIMULUS_LINEAR = {"gaussian_2d", "gaussian_1d", "elliptical", "dog"}
+MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",))}
 
 
 def parameter_names(model):
@@ -79,23 +45,14 @@ DEFAULT_HRF = dict(t_start=0.0, t_stop=45.0, peak_delay=6.16, under_delay=12.0, 
 
 @dataclass
 class RefStimulus:
-    """A stimulus as GEM analyses it (already at analysis resolution).
-
-    frames : (rows, cols, T) for 2-D models, or (N, T) for the 1-D model.
-    radius : visual-field radius in degrees (2-D) -- or, for 1-D, ``axis`` gives the coordinates.
-    """
+    """A stimulus as GEM analyses it (already at analysis resolution): frames (rows, cols, T)."""
 
     frames: np.ndarray
     TR: float
-    radius: float = None
-    axis: np.ndarray = None
+    radius: float
     hrf: dict = field(default_factory=lambda: dict(DEFAULT_HRF))
     n_down: int = None
     slice_time_ref: float = None
-
-    @property
-    def is_1d(self):
-        return self.frames.ndim == 2
 
     @property
     def num_frames_hi(self):
@@ -106,9 +63,7 @@ class RefStimulus:
         return self.num_frames_hi if self.n_down is None else self.n_down
 
     def pixel_coordinates(self):
-        """(x, y) per pixel, flattened in C order over (rows, cols). 1-D: (axis, None)."""
-        if self.is_1d:
-            return np.asarray(self.axis, dtype=np.float64), None
+        """(x, y) per pixel, flattened in C order over (rows, cols)."""
         rows, cols = self.frames.shape[:2]
         ys = np.linspace(-self.radius, self.radius, rows)
         xs = np.linspace(-self.radius, self.radius, cols)
@@ -177,26 +132,13 @@ def project_out(timecourses, Q):
 
 
 # --------------------------------------------------------------------------------------------------
-# Spatial weights and neural drives
+# Forward model
 # --------------------------------------------------------------------------------------------------
 
 def gaussian_weights(x, y, mu_x, mu_y, sigma):
-    """(n, pixels) isotropic Gaussian, peak 1. ``y``/``mu_y`` may be None (1-D)."""
-    mu_x, sigma = np.atleast_1d(mu_x)[:, None], np.atleast_1d(sigma)[:, None]
-    d2 = (x[None, :] - mu_x) ** 2
-    if y is not None:
-        d2 = d2 + (y[None, :] - np.atleast_1d(mu_y)[:, None]) ** 2
-    return np.exp(-d2 / (2.0 * sigma ** 2))
-
-
-def elliptical_weights(x, y, mu_x, mu_y, sigma_major, sigma_minor, theta):
-    """(n, pixels) rotated Gaussian, peak 1; major axis at angle theta from +x."""
+    """(n, pixels) isotropic Gaussian, peak 1."""
     col = lambda v: np.atleast_1d(v)[:, None]  # noqa: E731
-    dx, dy = x[None, :] - col(mu_x), y[None, :] - col(mu_y)
-    c, s = np.cos(col(theta)), np.sin(col(theta))
-    along = dx * c + dy * s
-    across = -dx * s + dy * c
-    return np.exp(-(along ** 2 / (2.0 * col(sigma_major) ** 2) + across ** 2 / (2.0 * col(sigma_minor) ** 2)))
+    return np.exp(-((x[None, :] - col(mu_x)) ** 2 + (y[None, :] - col(mu_y)) ** 2) / (2.0 * col(sigma) ** 2))
 
 
 def neural_drive(weights, stim: RefStimulus):
@@ -204,72 +146,20 @@ def neural_drive(weights, stim: RefStimulus):
     return weights @ stim.flat_frames()
 
 
-# --------------------------------------------------------------------------------------------------
-# Forward models
-# --------------------------------------------------------------------------------------------------
-
-def _columns(params, model):
+def bold_signals(params, stim: RefStimulus):
+    """(n, T) unit-amplitude BOLD timecourses for (n, 3) parameters mu_x, mu_y, sigma."""
     params = np.atleast_2d(np.asarray(params, dtype=np.float64))
-    names = parameter_names(model)
-    if params.shape[1] != len(names):
-        raise ValueError(f"{model} needs {len(names)} parameters {names}, got {params.shape[1]}")
-    return [params[:, i] for i in range(len(names))]
-
-
-def neural_bases(model, params, stim: RefStimulus):
-    """The k neural regressors (k, n, T_hi) whose amplitudes are the model's linear parameters."""
     x, y = stim.pixel_coordinates()
-    cols = _columns(params, model)
-    if model == "gaussian_2d":
-        mx, my, s = cols
-        return neural_drive(gaussian_weights(x, y, mx, my, s), stim)[None]
-    if model == "gaussian_1d":
-        mu, s = cols
-        return neural_drive(gaussian_weights(x, None, mu, None, s), stim)[None]
-    if model == "elliptical":
-        return neural_drive(elliptical_weights(x, y, *cols), stim)[None]
-    if model == "dog":
-        mx, my, s_c, s_s = cols
-        center = neural_drive(gaussian_weights(x, y, mx, my, s_c), stim)
-        surround = neural_drive(gaussian_weights(x, y, mx, my, s_s), stim)
-        return np.stack([center, -surround])
-    if model == "css":
-        mx, my, s, n = cols
-        u = neural_drive(gaussian_weights(x, y, mx, my, s), stim)
-        return (np.maximum(u, 0.0) ** n[:, None])[None]
-    if model == "dn":
-        mx, my, s1, s2, C = cols
-        u1 = neural_drive(gaussian_weights(x, y, mx, my, s1), stim)
-        u2 = neural_drive(gaussian_weights(x, y, mx, my, s2), stim)
-        denom = 1.0 + C[:, None] * u2
-        return np.stack([u1 / denom, -(C[:, None] * u2) / denom])
-    raise KeyError(model)
-
-
-def bold_bases(model, params, stim: RefStimulus):
-    """The k regressors after HRF and sampling: (k, n, T)."""
-    h = hrf_curve(stim)
-    bases = neural_bases(model, params, stim)
-    return np.stack([sample_frames(convolve_causal(b, h), stim) for b in bases])
+    neural = neural_drive(gaussian_weights(x, y, params[:, 0], params[:, 1], params[:, 2]), stim)
+    return sample_frames(convolve_causal(neural, hrf_curve(stim)), stim)
 
 
 def predict(model, params, amplitudes, stim: RefStimulus):
-    """(n, T) prediction = sum_k amplitude_k * basis_k (no baseline, no nuisance)."""
-    bases = bold_bases(model, params, stim)
+    """(n, T) prediction = amplitude * signal (no baseline, no nuisance)."""
+    if model != "gaussian_2d":
+        raise KeyError(model)
     amplitudes = np.atleast_2d(np.asarray(amplitudes, dtype=np.float64))
-    if amplitudes.shape[1] != bases.shape[0]:
-        raise ValueError(f"{model} needs {bases.shape[0]} amplitudes {linear_names(model)}")
-    return np.einsum("kn,knt->nt", amplitudes.T, bases)
-
-
-def dn_reduced_from_abcd(a, b, c, d):
-    """Map Aqil et al. (2021) (a, b, c, d) to the reduced (A, B, C)."""
-    return a / d, b / d, c / d
-
-
-def dn_abcd_prediction(u1, u2, a, b, c, d):
-    """Aqil et al. (2021) DN neural response, for cross-checking the reduced form."""
-    return (a * u1 + b) / (c * u2 + d) - b / d
+    return amplitudes[:, :1] * bold_signals(params, stim)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -302,10 +192,9 @@ def simulate(model, params, amplitudes, stim: RefStimulus, *, cnr=np.inf, noise=
              baseline=1000.0, drift_scale=0.0, nDCT=1, seed=0):
     """Simulate measured timecourses for ``params`` (n, d).
 
-    CNR is the SD of the nuisance-projected prediction over the noise SD (noise SD is 1). The given
-    amplitudes fix the ratio between linear terms; all of them are scaled together to reach the CNR.
-    With ``cnr=inf`` the prediction keeps the given amplitudes and no noise is added.
-    Drift is a random combination of the nuisance cosines, so a correct fit removes it exactly.
+    CNR is the SD of the nuisance-projected prediction over the noise SD (noise SD is 1); the amplitudes
+    are scaled to reach it. With ``cnr=inf`` the given amplitudes are kept and no noise is added. Drift is
+    a random combination of the nuisance cosines, so a correct fit removes it exactly.
     """
     rng = np.random.default_rng(seed)
     params = np.atleast_2d(np.asarray(params, dtype=np.float64))
@@ -338,19 +227,11 @@ def simulate(model, params, amplitudes, stim: RefStimulus, *, cnr=np.inf, noise=
                          clean=clean.T, cnr=float(cnr), noise=noise, seed=seed)
 
 
-# --------------------------------------------------------------------------------------------------
-# Scores (for checks independent of GEM's own scoring)
-# --------------------------------------------------------------------------------------------------
-
-def best_linear_fit(model, params, y, stim: RefStimulus, nDCT=1):
-    """Unconstrained least-squares amplitudes and R^2 of ``y`` (T,) given nonlinear ``params`` (d,).
-
-    R^2 is the fraction of nuisance-projected variance explained, as GEM reports it.
-    """
+def best_linear_fit(params, y, stim: RefStimulus, nDCT=1):
+    """Least-squares amplitude and R^2 of ``y`` (T,) for one parameter set (3,); R^2 as GEM reports it."""
     Q = dct_basis(stim.num_frames, nDCT)
-    X = bold_bases(model, np.atleast_2d(params), stim)[:, 0, :]          # (k, T)
-    Xp = project_out(X, Q)
+    s = project_out(bold_signals(params, stim), Q)[0]
     yp = project_out(np.atleast_2d(y), Q)[0]
-    beta, *_ = np.linalg.lstsq(Xp.T, yp, rcond=None)
-    resid = yp - Xp.T @ beta
+    beta = (s @ yp) / (s @ s)
+    resid = yp - beta * s
     return beta, 1.0 - resid @ resid / (yp @ yp)

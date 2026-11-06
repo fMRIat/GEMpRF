@@ -97,13 +97,15 @@ def write_nifti(path, data, tr):
     nib.save(img, path)
 
 
-def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True):
+def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
     root = tree.getroot()
 
     root.find(".//refine_fitting").set("enable", "True" if refine else "False")
+    if trust_region is not None:
+        root.find(".//refine_fitting").set("trust_region_steps", f"{trust_region:g}")
     root.find(".//input_datasrc/BIDS").set("enable", "False")
 
     rows, cols = stim.frames.shape[:2]
@@ -182,11 +184,10 @@ def main(argv=None):
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; the first is the default GPU")
     ap.add_argument("--batches", type=int, default=4)
     ap.add_argument("--no-refine", action="store_true", help="grid search only (convention check)")
+    ap.add_argument("--trust-region", type=float, default=None,
+                    help="refine trust region in grid steps (0 = off, i.e. pre-change GEM); default: config template")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
     args = ap.parse_args(argv)
-
-    if args.model == "gaussian_1d":
-        raise SystemExit("1-D fixtures need the 1-D stimulus path in GEM (plan Phase 1b); not available yet")
 
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -218,7 +219,8 @@ def main(argv=None):
     cfg = None
     if args.model in GEM_MODEL_NAMES:
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
-                           [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine)
+                           [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
+                           trust_region=args.trust_region)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

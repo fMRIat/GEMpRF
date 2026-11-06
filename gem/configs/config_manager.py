@@ -123,10 +123,15 @@ class ConfigurationWrapper:
         # Enable/disable Refine fitting  
         refine_fitting_node_params = cls.parse_attrs(cls.config_data.get("refine_fitting", {}), {
             "enable": lambda v: v.lower() == "true",
-            "refinefit_on_gpu": lambda v: v.lower() == "true"
+            "refinefit_on_gpu": lambda v: v.lower() == "true",
+            "trust_region_steps": float,
         })
         cls.refine_fitting_enabled = refine_fitting_node_params['enable']
         cls.is_refinefit_on_gpu = refine_fitting_node_params['refinefit_on_gpu']
+        # Longest move of the refined fit from its grid point, in grid steps per parameter; a longer step
+        # is shortened along its direction before the worse-error test. 0 disables it (pre-0.3 behaviour).
+        # Absent in older configs -> default 1 grid step (see gem/core/quadratic_refine.trust_region_clip).
+        cls.refine_trust_region_steps = refine_fitting_node_params.get('trust_region_steps', 1.0)
      
         # Optional analysis params
         opt_node = cls.search_space.get("optional_analysis_params", {})
