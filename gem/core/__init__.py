@@ -7,11 +7,6 @@ into prfmodel (popylar-org/prfmodel) as a fitter without re-deriving the numeric
 
 Modules
 -------
-axis_grid         cartesian parameter grid with a validity mask, index stencils (cube / star), periodic axes
-quadratic_refine  GEM's non-iterative fine fit for any d, and the refine trust region (used by GEM)
-coverage          per-vertex stimulus coverage of a pRF (used by GEM)
-
-axis_grid and quadratic_refine.solve are groundwork for the multi-parameter refine (not wired in yet; pinned
-against GEM's current d = 3 refine by the tests). k-regressor scoring (varpro) and a nuisance module existed
-in commit ab190d1 and were removed until the DoG/DN step needs them.
+quadratic_refine  GEM's non-iterative fine fit for any number of parameters, and its trust region
+coverage          per-vertex stimulus coverage of a pRF
 """

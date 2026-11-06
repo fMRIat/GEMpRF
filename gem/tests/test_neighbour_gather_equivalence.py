@@ -31,7 +31,7 @@ def _reference_inputs(seed=0):
     rng = np.random.default_rng(seed)
     e = rng.normal(size=(NUM_Y_SIGNALS, NUM_MODEL_SIGNALS))
     de = rng.normal(size=(NUM_PARAMS, NUM_Y_SIGNALS, NUM_MODEL_SIGNALS))
-    # get_full_2_validated_indices() marks neighbours that fell outside the validated grid with -1
+    # PRFSpace.neighbour_columns() marks neighbours that fell outside the validated grid with -1
     neighbour_columns = rng.integers(-1, NUM_MODEL_SIGNALS, size=(NUM_Y_SIGNALS, NUM_NEIGHBOURS))
     return e, de, neighbour_columns
 

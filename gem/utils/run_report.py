@@ -36,8 +36,6 @@ class RunReport:
     SETUP_PHASE_LABELS = (
         ("stimulus_sec", "stimulus + HRF"),
         ("model_signals_sec", "model signals"),
-        ("mpinv_sec", "M-inverse thread"),
-        ("refine_tables_sec", "refine lookup tables"),
     )
 
     # ------------------------------------------------------------------ counts
@@ -74,8 +72,8 @@ class RunReport:
     def set_setup_timing(self, **phases):
         """Record how long a once-per-run setup phase took, in seconds.
 
-        Setup -- stimulus load and HRF convolution, model-signal synthesis, the M-inverse thread,
-        the refinement's lookup tables -- runs before any file is fitted and is excluded from the
+        Setup -- stimulus load and HRF convolution, model-signal synthesis -- runs before any file is
+        fitted and is excluded from the
         per-analysis durations, so without this a run that spends ten minutes before its first fit
         is indistinguishable from one that starts immediately.
         """

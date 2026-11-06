@@ -17,8 +17,6 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '.
 
 import numpy as np
 import cupy as cp
-import threading
-import queue
 import os
 import datetime
 import cProfile
@@ -35,7 +33,6 @@ from gem.space.PRFSpace import PRFSpace
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
 from gem.analysis.prf_analysis import PRFAnalysis
-from gem.space.coefficient_matrix import CoefficientMatix
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 from gem.utils import oom_retry
 from gem.model.selected_prf_model import SelectedPRFModel
@@ -170,21 +167,6 @@ class GEMpRFAnalysis:
             raise ValueError("Invalid PRF Model")
 
         return additional_dimensions
-
-    @classmethod
-    def execute_Grids2MpInv_NewMethod(cls, prf_space : PRFSpace, result_queue):
-        # neighbour search (the kdtree.query / filter-loop split is timed inside PRFSpace)
-        _t_neigh_start = time.time()
-        prf_space.compute_multidim_points_neighbours()
-        _num_points = len(prf_space.multi_dim_points_cpu)
-        Logger.print_timing_message(f"compute_multidim_points_neighbours ({_num_points} points): {datetime.timedelta(seconds=time.time() - _t_neigh_start)}")
-
-        # pinv loop over all grid points
-        _t_pinv_start = time.time()
-        arr_2d_location_inv_M = CoefficientMatix.Wrapper_Grids2MpInv_numba(prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_vf_neighbours)
-        Logger.print_timing_message(f"Wrapper_Grids2MpInv_numba pinv loop ({_num_points} points): {datetime.timedelta(seconds=time.time() - _t_pinv_start)}")
-
-        result_queue.put(arr_2d_location_inv_M)
 
     @classmethod
     def get_selected_prf_model(cls, cfg):
@@ -608,7 +590,7 @@ class GEMpRFAnalysis:
                 override = new_override
 
     @classmethod
-    def get_pRF_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, arr_2d_location_inv_M_cpu, measured_data_filepath, timer=None, batch_size_override=None):
+    def get_pRF_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, measured_data_filepath, timer=None, batch_size_override=None):
         valid_refined_prf_points_XY = None
         r2_results = None
         timer = timer if timer is not None else PhaseTimer(enabled=False)
@@ -656,7 +638,7 @@ class GEMpRFAnalysis:
                 # evaluate e and de/dtheta straight into the (num_Y_signals, max_neighbours) shape the
                 # refinement reads, instead of over the whole grid
                 with timer.phase("neighbour columns"):
-                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj, arr_2d_location_inv_M_cpu)
+                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj)
                 with timer.phase("derivative gather"):
                     e_neighbour_terms = GridFit.gather_neighbour_terms(e, neighbour_columns)
                     de_neighbour_terms = GridFit.accumulate_derivative_neighbour_terms(Y_signals_batch_gpu,
@@ -668,7 +650,6 @@ class GEMpRFAnalysis:
                 with timer.phase("refine solve"):
                     refined_matching_results_XY = RefineFit.get_refined_fit_results(prf_space,
                                                                                     best_fit_proj,
-                                                                                    arr_2d_location_inv_M_cpu,
                                                                                     refine_input_vecs,
                                                                                     neighbour_columns)
                 del refine_input_vecs
@@ -784,15 +765,6 @@ class GEMpRFAnalysis:
             Logger.print_red_message("No data files found. Please check the specified paths in your XML configuration file. Aborting now...", print_file_name=False)
             return
 
-        # NOTE: ----------------- COMMON VARIABLES
-        arr_2d_location_inv_M_cpu = None
-
-        # M-Matrix
-        result_queue = queue.Queue()
-        MpInv_thread = threading.Thread(target=cls.execute_Grids2MpInv_NewMethod, args=(prf_space, result_queue))
-        MpInv_thread.start()
-        mpinv_thread_start_time = datetime.datetime.now()
-
         # dictionary to hold all the stimulus-task specific data
         task_specific_data_dict = {}
         class TaskSpecificData:
@@ -832,25 +804,6 @@ class GEMpRFAnalysis:
         # for its large contiguous error matrices.
         gpu_utils.release_pool_on_all_devices()
 
-        # get M-inverse matrix
-        if arr_2d_location_inv_M_cpu is None:
-            join_start_time = datetime.datetime.now()
-            MpInv_thread.join()
-            if not result_queue.empty():
-                arr_2d_location_inv_M_cpu = result_queue.get()
-            Logger.print_timing_message(f"M-inverse thread: {datetime.datetime.now() - mpinv_thread_start_time} total, of which {datetime.datetime.now() - join_start_time} spent waiting after the GPU work")
-            report.set_setup_timing(mpinv_sec=(datetime.datetime.now() - mpinv_thread_start_time).total_seconds())
-
-            # build the refinement's padded lookup tables here rather than lazily inside the first
-            # concatenation block, whose timer would otherwise absorb the whole one-time cost.
-            # NOTE: unlike individual_run, the M-inverse thread above is started unconditionally
-            # here, so the tables have to be guarded on the refinement actually being enabled.
-            if cfg.refine_fitting_enabled:
-                _t_prepare = datetime.datetime.now()
-                RefineFit.prepare(arr_2d_location_inv_M_cpu, prf_space)
-                report.set_setup_timing(refine_tables_sec=(datetime.datetime.now() - _t_prepare).total_seconds())
-                Logger.print_timing_message(f"RefineFit padded tables: {datetime.datetime.now() - _t_prepare}")
-
         # NOTE: Process each Concatenation Block
         class YSignalsInfo:
             def __init__(self, Y_signals_cpu, task_name):
@@ -871,7 +824,7 @@ class GEMpRFAnalysis:
                 block_fallback_stats = cls._run_with_oom_retry(
                     lambda batch_size_override: cls._process_concatenation_block(
                         cfg, prf_model, prf_space, concatenate_block_info, task_specific_data_dict,
-                        arr_2d_location_inv_M_cpu, refinefit_on_gpu, default_gpu_id, YSignalsInfo,
+                        refinefit_on_gpu, default_gpu_id, YSignalsInfo,
                         counter, len(required_concatenations_info), start_time, timer=timer,
                         batch_size_override=batch_size_override),
                     input_desc=concatenate_block_info.concatenation_result_filepath,
@@ -893,7 +846,7 @@ class GEMpRFAnalysis:
 
     @classmethod
     def _process_concatenation_block(cls, cfg, prf_model, prf_space, concatenate_block_info, task_specific_data_dict,
-                                     arr_2d_location_inv_M_cpu, refinefit_on_gpu, default_gpu_id, YSignalsInfo,
+                                     refinefit_on_gpu, default_gpu_id, YSignalsInfo,
                                      counter, num_concatenation_blocks, start_time, timer=None,
                                      batch_size_override=None):
         """Run a single concatenation block. Raises on failure; the caller records it in the run report.
@@ -981,7 +934,7 @@ class GEMpRFAnalysis:
                 # gather e at the neighbourhood of each winner, then release the full matrix before
                 # the derivative terms are evaluated into the same small shape
                 with timer.phase("neighbour columns"):
-                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj, arr_2d_location_inv_M_cpu)
+                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj)
                 with timer.phase("derivative gather"):
                     e_neighbour_terms = GridFit.gather_neighbour_terms(concatenated_e, neighbour_columns)
                     del concatenated_e
@@ -1001,7 +954,6 @@ class GEMpRFAnalysis:
                 with timer.phase("refine solve"):
                     refined_matching_results_XY = RefineFit.get_refined_fit_results(prf_space=prf_space,
                                                                                     best_fit_proj=best_fit_proj,
-                                                                                    arr_2d_location_inv_M_cpu=arr_2d_location_inv_M_cpu,
                                                                                     refine_input_vecs=refine_input_vecs,
                                                                                     neighbour_columns=neighbour_columns)
                 del refine_input_vecs
@@ -1124,13 +1076,6 @@ class GEMpRFAnalysis:
         stimulus = GEMpRFAnalysis.load_stimulus(cfg, stimulus_info)
         report.set_setup_timing(stimulus_sec=time.time() - _t_stimulus)
 
-        # M-Matrix
-        if cfg.refine_fitting_enabled:
-            result_queue = queue.Queue()
-            MpInv_thread = threading.Thread(target=cls.execute_Grids2MpInv_NewMethod, args=(prf_space, result_queue))
-            MpInv_thread.start()
-            mpinv_thread_start_time = datetime.datetime.now()
-
         #...get Orthogonalization matrix
         ortho_matrix_dim = stimulus.NumFrames if (not stimulus.HighTemporalResolutionEnabled) else stimulus.NumFramesDownsampled
         ortho_matrix = OrthoMatrix(nDCT=cfg.nDCT, num_frame_stimulus=ortho_matrix_dim)
@@ -1152,25 +1097,6 @@ class GEMpRFAnalysis:
         # the first error matrix fails to allocate while free memory still reads in the tens of GB.
         gpu_utils.release_pool_on_all_devices()
         Logger.print_green_message("model signals computed...", print_file_name=False)
-
-        #...get M-inverse matrix
-        arr_2d_location_inv_M_cpu = None
-        if cfg.refine_fitting_enabled:
-            inv_mat_join_start_time = datetime.datetime.now()
-            MpInv_thread.join()
-            if not result_queue.empty():
-                arr_2d_location_inv_M_cpu = result_queue.get()
-            # the thread runs concurrently with the GPU work above, so the join only measures
-            # what is left of it; the thread's own wall time is the number to compare across runs.
-            Logger.print_green_message(f"Time taken to compute M-inverse matrix: {datetime.datetime.now() - mpinv_thread_start_time} (of which {datetime.datetime.now() - inv_mat_join_start_time} waiting after the GPU work)\n", print_file_name=False)
-            report.set_setup_timing(mpinv_sec=(datetime.datetime.now() - mpinv_thread_start_time).total_seconds())
-
-            # build the refinement's padded lookup tables here rather than lazily inside the first
-            # file, whose timer would otherwise absorb the whole one-time cost
-            _t_prepare = datetime.datetime.now()
-            RefineFit.prepare(arr_2d_location_inv_M_cpu, prf_space)
-            report.set_setup_timing(refine_tables_sec=(datetime.datetime.now() - _t_prepare).total_seconds())
-            Logger.print_timing_message(f"RefineFit padded tables: {datetime.datetime.now() - _t_prepare}")
 
         # # end time
         # end_time = time.time()
@@ -1208,7 +1134,7 @@ class GEMpRFAnalysis:
                 valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records = GEMpRFAnalysis._run_with_oom_retry(
                     lambda batch_size_override: GEMpRFAnalysis.get_pRF_estimations(
                         cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis,
-                        arr_2d_location_inv_M_cpu, measured_data_filepath, timer=timer,
+                        measured_data_filepath, timer=timer,
                         batch_size_override=batch_size_override),
                     input_desc=measured_data_filepath,
                     default_gpu_id=ggm.get_instance().default_gpu_id, report=report)

@@ -9,18 +9,16 @@ d + 1 equations (one value row, d derivative rows). The stationary point solves 
 values and gradients the fit is determined by far fewer neighbours than a values-only fit, which is what
 lets GEM refine without iterating.
 
-Coefficient layout (``term_layout``), identical to GEM's hard-coded d = 3 layout for d = 3::
+Coefficient layout (``term_layout``; for d = 3 the layout GEM hard-coded until 2026-11)::
 
     [a_11, ..., a_dd,  a_12, a_13, ..., a_(d-1)d,  b_1, ..., b_d,  c]
 
 Value row of a point x: ``x_i**2``, ``2 x_i x_j``, ``x_i``, ``1``. Derivative row k: ``2 x_k`` under
-a_kk, ``2 x_j`` / ``2 x_i`` under a_ij for k = i / k = j, and ``1`` under b_k. ``design_rows`` evaluates
-these in the same order of operations as `gem.space.coefficient_matrix._fill_M_rows`, so for d = 3 in
-absolute coordinates the matrices are bit-identical (pinned by a test).
+a_kk, ``2 x_j`` / ``2 x_i`` under a_ij for k = i / k = j, and ``1`` under b_k.
 
-Coordinates. ``solve(..., center=None)`` fits in absolute coordinates, as GEM does today.
-``center=winner`` fits in offsets from the winner: the same quadratic mathematically, but M is far better
-conditioned (cond 3.5e4 -> 7.6 at d = 4); the step is returned in absolute coordinates either way.
+Coordinates. GEM fits with ``center=winner``, i.e. in offsets from the winner: the same quadratic as in
+absolute coordinates (which GEM used until 2026-11), but M is far better conditioned (cond 3.5e4 -> 7.6
+at d = 4). The step is returned in absolute coordinates either way.
 
 Everything here is batched over a leading axis and works on NumPy or CuPy arrays.
 """
@@ -93,7 +91,7 @@ def rhs_vector(values, gradients, xp=None):
     return stacked.reshape(*stacked.shape[:-2], -1)
 
 
-def solve(points, values, gradients, mask=None, center=None, damping=0.0, xp=None):
+def solve(points, values, gradients, mask=None, center=None, method=None, diagnostics=False, xp=None):
     """Fit the quadratic and return its stationary point.
 
     points    : (B, n, d) neighbour coordinates (absolute)
@@ -101,12 +99,16 @@ def solve(points, values, gradients, mask=None, center=None, damping=0.0, xp=Non
     gradients : (B, n, d) score gradient at the neighbours
     mask      : (B, n) bool, True for neighbours that exist / are valid (default: all)
     center    : (B, d) or None. If given, fit in offsets from it (better conditioned).
-    damping   : >= 0. Solves (2A - damping*I) step = -b instead of 2A step = -b, which shortens steps
-                along flat or wrong-curvature directions (0 = GEM's behaviour).
+    method    : "normal" solves the (n_coef x n_coef) normal equations M^T M coef = M^T rhs; "pinv" applies
+                pinv(M). Default: "normal" with ``center`` (centred M is well conditioned, cond ~ 8 at
+                d = 3, so squaring it is harmless) and "pinv" without. The normal equations keep the
+                batched solve on small matrices, which CuPy handles in one batched call, while M itself
+                is (n * (d + 1)) x n_coef, e.g. 108 x 10 for GEM's 27-point d = 3 neighbourhood.
+    diagnostics : also return ``is_maximum`` (B,) bool, A negative definite (one eigvalsh per point).
 
     Returns a dict with ``theta`` (B, d) absolute stationary point, ``A``, ``b``, ``c`` (in the fitted
-    coordinates), ``value`` (B,) the quadratic's value at theta, ``is_maximum`` (B,) bool (A negative
-    definite) and ``coef``.
+    coordinates), ``value`` (B,) the quadratic's value at theta, ``coef`` and, with ``diagnostics``,
+    ``is_maximum``.
 
     Invalid neighbours are removed by zeroing their rows in M and in the right-hand side, which leaves
     the least-squares solution identical to fitting the valid rows only.
@@ -122,17 +124,24 @@ def solve(points, values, gradients, mask=None, center=None, damping=0.0, xp=Non
         M = xp.where(row_mask[..., None], M, 0.0)
         rhs = xp.where(row_mask, xp.nan_to_num(rhs), 0.0)
 
-    coef = xp.einsum("bij,bj->bi", xp.linalg.pinv(M), rhs)
+    method = method or ("pinv" if center is None else "normal")
+    if method == "normal":
+        MtM = xp.einsum("bri,brj->bij", M, M)
+        Mtr = xp.einsum("bri,br->bi", M, rhs)
+        coef = xp.einsum("bij,bj->bi", xp.linalg.pinv(MtM), Mtr)
+    elif method == "pinv":
+        coef = xp.einsum("bij,bj->bi", xp.linalg.pinv(M), rhs)
+    else:
+        raise ValueError(method)
     A, b, c = coefficients_to_abc(coef, d, xp)
 
-    H = 2.0 * A
-    if damping:
-        H = H - damping * xp.eye(d)[None]
-    step = xp.einsum("bij,bj->bi", xp.linalg.pinv(H), -b)
+    step = xp.einsum("bij,bj->bi", xp.linalg.pinv(2.0 * A), -b)     # pinv: A can be singular
     value = xp.einsum("bi,bij,bj->b", step, A, step) + xp.einsum("bi,bi->b", b, step) + c
-    is_max = xp.all(xp.linalg.eigvalsh(A) < 0, axis=-1)
     theta = step if center is None else step + xp.asarray(center, dtype=xp.float64)
-    return dict(theta=theta, A=A, b=b, c=c, value=value, is_maximum=is_max, coef=coef)
+    out = dict(theta=theta, A=A, b=b, c=c, value=value, coef=coef)
+    if diagnostics:
+        out["is_maximum"] = xp.all(xp.linalg.eigvalsh(A) < 0, axis=-1)
+    return out
 
 
 def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=None):
@@ -170,14 +179,3 @@ def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=N
     alpha = xp.where(clipped, 1.0 / xp.where(clipped, reach, 1.0), 1.0)
     return start + alpha[:, None] * (theta - start), clipped
 
-
-def clip_step(start, theta, max_alpha):
-    """Shorten ``theta - start`` to ``start + min(1, max_alpha) * (theta - start)`` (feasible-region clip).
-
-    ``max_alpha`` (B,) is the largest feasible fraction of the step, from the model's
-    ``max_step_to_bounds``. Returns (clipped theta, clipped mask).
-    """
-    xp = array_namespace(start, theta, max_alpha)
-    alpha = xp.clip(xp.asarray(max_alpha, dtype=xp.float64), 0.0, 1.0)
-    clipped = alpha < 1.0
-    return start + alpha[:, None] * (theta - start), clipped
