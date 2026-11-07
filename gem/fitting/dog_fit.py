@@ -2,15 +2,47 @@
 
 A DoG grid point (x, y, sigma_c, sigma_s) is the pair of basis signals (x, y, sigma_c) and (x, y, sigma_s), so no
 DoG signal is synthesized for the grid search or the fine fit: the scores come from the basis scores y . s' and
-the correlation of each pair (gem.core.dog). Only the refined estimates are synthesized, two Gaussians each.
+the correlation of each pair (gem.core.two_amplitudes). Only the refined estimates are synthesized, two Gaussians each.
 """
 import numpy as np
 import cupy as cp
 
-from gem.core import dog
+from gem.core import two_amplitudes
+from gem.core._xp import array_namespace
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
+
+#: a DoG's second amplitude (the surround) is suppressive
+SURROUND = -1
+
+
+def pair_terms(s_c, s_s, ds_c, ds_s, xp=None):
+    """r = s'_c . s'_s and its derivatives with respect to (x, y, sigma_c, sigma_s).
+
+    s_c, s_s (..., T): the two signals; ds_c, ds_s (3, ..., T): their derivatives with respect to (x, y, sigma).
+    Returns r (...) and dr (..., 4).
+    """
+    xp = xp or array_namespace(s_c, s_s)
+    dot = lambda a, b: xp.sum(a * b, axis=-1)                                      # noqa: E731
+    r = dot(s_c, s_s)
+    dr = xp.stack([dot(ds_c[0], s_s) + dot(s_c, ds_s[0]), dot(ds_c[1], s_s) + dot(s_c, ds_s[1]),
+                   dot(ds_c[2], s_s), dot(s_c, ds_s[2])], axis=-1)
+    return r, dr
+
+
+def neighbour_vectors(p_c, p_s, r, dp_c3, dp_s3, dr, xp=None):
+    """[e, de/dx, de/dy, de/dsigma_c, de/dsigma_s] (..., 5) for the fine fit.
+
+    p_c, p_s, r (...): projections and correlation; dp_c3, dp_s3 (..., 3): derivatives of p_c (centre signal)
+    and p_s (surround signal) with respect to their Gaussian's (x, y, sigma); dr (..., 4) from pair_terms.
+    """
+    xp = xp or array_namespace(p_c, p_s, r)
+    zero = xp.zeros_like(p_c)[..., None]
+    dp_c = xp.concatenate([dp_c3, zero], axis=-1)                                   # sigma_s does not move s_c
+    dp_s = xp.concatenate([dp_s3[..., :2], zero, dp_s3[..., 2:]], axis=-1)          # sigma_c does not move s_s
+    e, _, _, de = two_amplitudes.score(p_c, p_s, r, dp_c, dp_s, dr, second_sign=SURROUND, xp=xp)
+    return xp.concatenate([e[..., None], de], axis=-1)
 
 
 class DoGFit:
@@ -57,7 +89,8 @@ class DoGFit:
 
         Scored in chunks of DoG points sized so that each (V, chunk) temporary stays ~128 MB."""
         chunk = max(1024, (1 << 24) // max(1, P.shape[0]))
-        return dog.grid_search(P, self.centre_cols_gpu, self.surround_cols_gpu, self.r, chunk=chunk, xp=cp)
+        return two_amplitudes.grid_search(P, self.centre_cols_gpu, self.surround_cols_gpu, self.r,
+                                         second_sign=SURROUND, chunk=chunk, xp=cp)
 
     def neighbour_vectors(self, Y, P, columns):
         """[e, de/dtheta] (V, n, 5) at the DoG grid points ``columns`` (V, n; -1 = no neighbour)."""
@@ -74,7 +107,7 @@ class DoGFit:
             uc, us = pairs[0, i:i + self.CHUNK // 8], pairs[1, i:i + self.CHUNK // 8]
             ds_c = cp.stack([self.take(d, uc).T for d in self.dS])
             ds_s = cp.stack([self.take(d, us).T for d in self.dS])
-            r, dr = dog.pair_terms(self.take(self.S, uc).T, self.take(self.S, us).T, ds_c, ds_s, xp=cp)
+            r, dr = pair_terms(self.take(self.S, uc).T, self.take(self.S, us).T, ds_c, ds_s, xp=cp)
             r_u.append(r)
             dr_u.append(dr)
         r = cp.zeros(columns.shape)
@@ -82,7 +115,7 @@ class DoGFit:
         flat = cp.asarray(np.flatnonzero(valid))
         r.ravel()[flat] = cp.concatenate(r_u)[cp.asarray(inverse.ravel())]
         dr.reshape(-1, 4)[flat] = cp.concatenate(dr_u)[cp.asarray(inverse.ravel())]
-        return dog.neighbour_vectors(p_c, p_s, r, dp_c, dp_s, dr, xp=cp)
+        return neighbour_vectors(p_c, p_s, r, dp_c, dp_s, dr, xp=cp)
 
     def score_at(self, Y, O_gpu, params, stimulus, cfg):
         """Score (V,) and surround/centre amplitude ratio (V,) of DoG estimates ``params`` (V, 4, host).
@@ -91,7 +124,8 @@ class DoGFit:
         (negative for a suppressive surround, 0 where the centre alone fits best).
         """
         (s_c, n_c), (s_s, n_s) = (self._unit_signals(params[:, cols], O_gpu, stimulus, cfg) for cols in ([0, 1, 2], [0, 1, 3]))
-        e, b_c, b_s, _ = dog.score(cp.sum(Y * s_c, 0), cp.sum(Y * s_s, 0), cp.sum(s_c * s_s, 0), xp=cp)
+        e, b_c, b_s, _ = two_amplitudes.score(cp.sum(Y * s_c, 0), cp.sum(Y * s_s, 0), cp.sum(s_c * s_s, 0),
+                                             second_sign=SURROUND, xp=cp)
         return e, (b_s / n_s) / (b_c / n_c)
 
     def _unit_signals(self, points, O_gpu, stimulus, cfg):

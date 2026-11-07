@@ -123,6 +123,7 @@ class Stimulus:
         Computes HRF-convolved stimulus timecourses for all pixels
         using a vectorized FFT-based approach.
         """
+        self.hrf_curve = np.asarray(hrf_curve, dtype=np.float64)   # kept for models nonlinear before the HRF (CSS)
         rows, cols, T = self.resampled_data.shape
         N = rows * cols
 
@@ -152,5 +153,12 @@ class Stimulus:
         if self.__flattened_columnmajor_stimulus_data_cpu is None: 
             self.__flattened_columnmajor_stimulus_data_cpu = np.reshape(stimulus_flat_data_cpu, (stim_height * stim_width, stim_frames), order='C') # each row contains a flat stimulus frame            
             
+    @property
+    def neural_data_cpu(self):
+        """The stimulus before the HRF, (pixels, frames) float64 in the layout of stimulus_data_cpu: what a model
+        that is nonlinear before the HRF (CSS) sums its pRF over."""
+        rows, cols, T = self.resampled_data.shape
+        return np.asarray(self.resampled_data, dtype=np.float64).reshape(rows * cols, T)
+
     def data_shape(self):
         return self.__resampled_hrf_convolved_data.shape

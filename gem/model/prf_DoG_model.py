@@ -2,7 +2,7 @@
 
 Parameters (x, y, sigma_centre, sigma_surround), on a grid of centre sigmas (default_sigmas) and surround sigmas
 (default_surround_sigmas) with sigma_surround > sigma_centre. Both amplitudes are linear and fitted per vertex
-(gem.core.dog); the model needs no CUDA of its own: it is evaluated from the Gaussian basis (gem.fitting.dog_fit).
+(gem.core.two_amplitudes); the model needs no CUDA of its own: it is evaluated from the Gaussian basis (gem.fitting.dog_fit).
 
 Results: Centerx0, Centery0, sigmaMajor = centre sigma, plus sigma2 (surround sigma) and the surround/centre
 amplitude ratio.
@@ -42,6 +42,10 @@ class PRFDoGModel(PRFGaussianModel):
 
     def to_output_xy_sigma(self, params):
         return params[:, :3]
+
+    def infeasible(self, params):
+        """No longer a DoG: the surround is not wider than the centre."""
+        return np.abs(params[:, 3]) <= np.abs(params[:, 2])
 
     def basis(self, prf_space):
         """The Gaussian model and grid the DoG is built from: same positions, every centre and surround sigma."""

@@ -37,7 +37,7 @@ STIM_3N2 = os.path.join(REPO_GEM_DIR, "tests", "testdata", "simulated", "3n2", "
 CONFIG_TEMPLATE = os.path.join(REPO_GEM_DIR, "configs", "analysis_configs", "analysis_config.xml")
 
 #: reference model name -> GEM <pRF_model><model> value, for models GEM can fit today
-GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog"}
+GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog", "css": "css"}
 
 #: (set, CNR, noise) combinations per suite; n vertices per set
 SUITES = {
@@ -177,7 +177,15 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
         node.set("num_sigmas", str(len(sur)))
         node.set("min_sigma", f"{sur.min():g}")
         node.set("max_sigma", f"{sur.max():g}")
-    sig = axes["sigma"] if "sigma" in axes else axes["sigma_center"]
+    if "log_n" in axes:                                            # CSS: a log-spaced exponent axis
+        ex = np.exp(axes["log_n"])
+        node = ss.find("default_exponents")
+        if node is None:
+            node = ET.SubElement(ss, "default_exponents")
+        node.set("num_exponents", str(len(ex)))
+        node.set("min_exponent", f"{ex.min():g}")
+        node.set("max_exponent", f"{ex.max():g}")
+    sig = next(axes[k] for k in ("sigma", "sigma_center", "size") if k in axes)     # CSS: sizes sigma / sqrt(n)
     sd = ss.find("default_sigmas")
     sd.set("num_sigmas", str(len(sig)))
     sd.set("min_sigma", f"{sig.min():g}")

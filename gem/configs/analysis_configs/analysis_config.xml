@@ -97,7 +97,7 @@
 
   <!-- Analysis Model -->
   <pRF_model>
-    <model>2d_gaussian</model> <!-- 2d_gaussian, (DoG, CSS not avaiable at the moment) -->
+    <model>2d_gaussian</model> <!-- 2d_gaussian, 1d_gaussian, dog, css -->
   </pRF_model>
 
   <!-- Measured data section -->
@@ -139,6 +139,7 @@
     <default_spatial_grid visual_field_radius="13.5" num_horizontal_prfs="151" num_vertical_prfs="151" min_coverage="0.1"/> <!-- min_coverage: drop grid points whose pRF lies less than this fraction on the stimulated pixels (0 = keep all) -->
     <default_sigmas num_sigmas="16" min_sigma="0.5" max_sigma="5"/>
     <default_surround_sigmas num_sigmas="16" min_sigma="1" max_sigma="16"/> <!-- dog model only: surround sigmas, log-spaced; the grid keeps surround > centre -->
+    <default_exponents num_exponents="8" min_exponent="0.05" max_exponent="1" fixed_exponent=""/> <!-- css model only: exponents n, log-spaced; the css grid reads default_sigmas as pRF sizes sigma/sqrt(n). fixed_exponent empty: n is fitted; a value (e.g. 0.25): n is held there and not fitted -->
     <nDCT value="1" comment="DCT bases to account for low frequency drift. Generate (2 * nDCT + 1) cosine regressors"/>
   </search_space>
 </root>

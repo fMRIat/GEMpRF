@@ -66,7 +66,8 @@ def test_noise_free_off_grid_interior_position_and_centre_size(report):
     """Position to sub-step accuracy. The centre size trades against the surround size, so the grid winner can land
     off along that ridge and one quadratic step recovers it only partly (CPU prototype: the same error with 8 or 16
     centre sizes and with trust regions of 1 or 2 steps). First GPU run, measured truths (scenarios.DOG_*):
-    0.18 / 0.17 / 0.38 steps (0.10 / 0.09 / 0.25 deg)."""
+    0.18 / 0.17 / 0.38 steps (0.10 / 0.09 / 0.25 deg); with local trust-region steps on the surround axis
+    0.13 / 0.11 / 0.37 steps (findings section 11)."""
     m = _one(report, "off_grid", np.inf)["interior"]
     assert m["n"] >= 20, m
     for name, limit in (("mu_x", 0.3), ("mu_y", 0.3), ("sigma_center", 0.75)):

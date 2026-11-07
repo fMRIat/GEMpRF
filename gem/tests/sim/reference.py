@@ -19,7 +19,8 @@ test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
 Models (parameter names follow prfmodel): ``gaussian_2d`` (mu_x, mu_y, sigma) and ``gaussian_1d``
 (mu, sigma; a Gaussian along x on a one-row stimulus), each with a linear ``amplitude``, and ``dog``
 (mu_x, mu_y, sigma_center, sigma_surround): amplitude_center * centre - amplitude_surround * surround, both peak-1
-Gaussians, so a positive amplitude_surround is a suppressive surround.
+Gaussians, so a positive amplitude_surround is a suppressive surround, and ``css`` (mu_x, mu_y, sigma, n; Kay et
+al. 2013): amplitude * HRF * (G . S)^n, the exponent applied to the summed stimulus before the HRF.
 """
 from dataclasses import dataclass, field
 
@@ -28,7 +29,8 @@ from scipy import special
 
 MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
           "gaussian_1d": (("mu", "sigma"), ("amplitude",)),
-          "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround"))}
+          "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround")),
+          "css": (("mu_x", "mu_y", "sigma", "n"), ("amplitude",))}
 
 
 def parameter_names(model):
@@ -37,6 +39,19 @@ def parameter_names(model):
 
 def linear_names(model):
     return MODELS[model][1]
+
+
+def css_size_log_n(params):
+    """CSS (mu_x, mu_y, sigma, n) in Kay et al.'s coordinates (mu_x, mu_y, size = sigma / sqrt(n), log n)."""
+    P = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    return np.c_[P[:, :2], P[:, 2] / np.sqrt(P[:, 3]), np.log(P[:, 3])]
+
+
+def css_from_size_log_n(coords):
+    """Inverse of css_size_log_n."""
+    K = np.atleast_2d(np.asarray(coords, dtype=np.float64))
+    n = np.exp(K[:, 3])
+    return np.c_[K[:, :2], K[:, 2] * np.sqrt(n), n]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -151,11 +166,14 @@ def neural_drive(weights, stim: RefStimulus):
     return weights @ stim.flat_frames()
 
 
-def bold_signals(params, stim: RefStimulus):
-    """(n, T) unit-amplitude BOLD timecourses for (n, 3) parameters mu_x, mu_y, sigma."""
+def bold_signals(params, stim: RefStimulus, exponent=None):
+    """(n, T) unit-amplitude BOLD timecourses for (n, 3) parameters mu_x, mu_y, sigma; with ``exponent`` (n,) the
+    neural drive is raised to it before the HRF (CSS)."""
     params = np.atleast_2d(np.asarray(params, dtype=np.float64))
     x, y = stim.pixel_coordinates()
     neural = neural_drive(gaussian_weights(x, y, params[:, 0], params[:, 1], params[:, 2]), stim)
+    if exponent is not None:
+        neural = neural ** np.asarray(exponent, dtype=np.float64)[:, None]
     return sample_frames(convolve_causal(neural, hrf_curve(stim)), stim)
 
 
@@ -176,6 +194,9 @@ def predict(model, params, amplitudes, stim: RefStimulus):
         params = np.atleast_2d(np.asarray(params, dtype=np.float64))
         return (amplitudes[:, :1] * bold_signals(params[:, [0, 1, 2]], stim)
                 - amplitudes[:, 1:2] * bold_signals(params[:, [0, 1, 3]], stim))
+    if model == "css":
+        params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+        return amplitudes[:, :1] * bold_signals(params[:, :3], stim, exponent=params[:, 3])
     return amplitudes[:, :1] * bold_signals(as_2d_params(model, params), stim)
 
 

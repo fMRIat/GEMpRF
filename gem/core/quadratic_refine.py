@@ -144,7 +144,28 @@ def solve(points, values, gradients, mask=None, center=None, method=None, diagno
     return out
 
 
-def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=None):
+def local_steps(axes, start, theta, steps):
+    """(B, d) grid step per row: ``steps`` (d,) on uniform axes; on a non-uniform axis (e.g. log-spaced) the distance
+    from the start's grid value to its neighbour in the direction of the step (the other neighbour at the axis end).
+
+    axes : d sorted 1-D host arrays, the grid's values per parameter.
+    """
+    xp = array_namespace(start, theta)
+    out = xp.broadcast_to(xp.asarray(steps, dtype=xp.float64), start.shape).copy()
+    for k, values in enumerate(axes):
+        values = np.asarray(values, dtype=np.float64)
+        d = np.diff(values)
+        if len(d) < 2 or np.allclose(d, np.median(d), rtol=1e-6, atol=0):
+            continue
+        a = xp.asarray(values)
+        i = xp.argmin(xp.abs(a[None, :] - start[:, k:k + 1]), axis=1)
+        up = a[xp.minimum(i + 1, len(values) - 1)] - a[i]
+        down = a[i] - a[xp.maximum(i - 1, 0)]
+        out[:, k] = xp.where(theta[:, k] >= start[:, k], xp.where(up > 0, up, down), xp.where(down > 0, down, up))
+    return out
+
+
+def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=None, axes=None):
     """Shorten each step ``theta - start`` so that no parameter moves more than ``radius`` grid steps.
 
     The quadratic is fitted to the grid neighbours, i.e. within +-1 step of the winner; beyond that it
@@ -158,6 +179,11 @@ def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=N
     grid range (e.g. sigma above the largest grid sigma). If ``grid_min`` / ``grid_max`` are given, such
     outward components are not limited (inward ones are).
 
+    Non-uniform axes: with ``axes`` (the grid's values per parameter) a step on a non-uniform axis is measured
+    in the local grid step (local_steps), not in ``steps`` (the median spacing). On the DoG's log-spaced surround
+    axis the median step is ~3x too small near 16 deg and too large near 1 deg; local steps halved 1 - R^2 and
+    improved the noise-free position RMSE from 0.16 to 0.12 deg (CPU study, findings section 11).
+
     start, theta : (B, d) arrays (NumPy or CuPy); steps : (d,) grid step per parameter, axes with a step
     of 0 (a fixed parameter) are not constrained; grid_min, grid_max : (d,) or None. NaN steps stay NaN
     (and are reverted downstream). Returns (clipped theta, bool mask of the clipped rows).
@@ -165,7 +191,7 @@ def trust_region_clip(start, theta, steps, radius=1.0, grid_min=None, grid_max=N
     xp = array_namespace(start, theta)
     if radius is None or radius <= 0:
         return theta, xp.zeros(theta.shape[0], dtype=bool)
-    steps = xp.asarray(steps, dtype=xp.float64)
+    steps = xp.asarray(steps, dtype=xp.float64) if axes is None else local_steps(axes, start, theta, steps)
     delta = theta - start
     scale = xp.broadcast_to(xp.where(steps > 0, steps * radius, xp.inf), delta.shape)
     if grid_min is not None and grid_max is not None:

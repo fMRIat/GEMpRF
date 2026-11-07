@@ -90,6 +90,7 @@ def test_apply_grid_fallback():
         "x_too_far": 1,
         "y_too_far": 0,
         "sigma_too_far": 1,
+        "exponent_too_far": 0,
         "zero_signal": 0,
         "on_grid": 4,        # distinct reverted vertices (rows 1-4)
     }

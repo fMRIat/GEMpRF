@@ -75,7 +75,11 @@ class GEMpRFAnalysis:
         "y_too_far":     8,   # |refined - coarse| in y     > MAX_GRID_STEPS_AWAY * y_step
         "sigma_too_far": 16,  # |refined - coarse| in sigma > MAX_GRID_STEPS_AWAY * sigma_step
         "zero_signal":   32,  # refined model timecourse all-zero -> R2 = -2 (individual-run path only)
+        "exponent_too_far": 64,  # |refined - coarse| in the CSS log exponent > MAX_GRID_STEPS_AWAY * its step
     }
+    #: per-run fallback counters (the reason bits plus totals)
+    FALLBACK_STAT_KEYS = ("total", "worse_error", "nan_refined", "x_too_far", "y_too_far", "sigma_too_far",
+                          "exponent_too_far", "zero_signal", "on_grid")
 
     @classmethod
     def get_hrf_curve(cls, cfg, stimulus : Stimulus):
@@ -163,6 +167,11 @@ class GEMpRFAnalysis:
                 search_space_sigma_range = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas'])) # 0.5 to 1.5
 
             additional_dimensions = PRFSpace.make_extra_dimensions(search_space_sigma_range)
+        elif selected_prf_model == SelectedPRFModel.CSS:          # Kay's (size, log n), see PRFCSSModel
+            sizes = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas']))
+            ex = cfg.default_exponents
+            log_n = () if ex.get('fixed_exponent') is not None else (np.log(np.geomspace(ex['min_exponent'], ex['max_exponent'], ex['num_exponents'])),)
+            additional_dimensions = PRFSpace.make_extra_dimensions(sizes, *log_n)
         elif selected_prf_model == SelectedPRFModel.DoG:
             centre = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas']))
             sur = cfg.default_surround_sigmas
@@ -180,6 +189,8 @@ class GEMpRFAnalysis:
             cls.__selected_prf_model = SelectedPRFModel.GAUSSIAN_1D
         elif cfg.pRF_model_details['model'] == "dog":
             cls.__selected_prf_model = SelectedPRFModel.DoG
+        elif cfg.pRF_model_details['model'] == "css":
+            cls.__selected_prf_model = SelectedPRFModel.CSS
         else:
             raise ValueError("Invalid PRF Model")
 
@@ -348,16 +359,23 @@ class GEMpRFAnalysis:
         radius = float(getattr(cfg, "refine_trust_region_steps", 1.0) or 0.0)
         if radius <= 0:
             return refined_XY
-        lo, hi = (None, None) if grid_bounds is None else grid_bounds
+        lo, hi, axes = (None, None, None) if grid_bounds is None else grid_bounds
         clipped_XY, _ = trust_region_clip(coarse_XY, refined_XY, np.asarray(grid_steps, dtype=np.float64), radius,
-                                          grid_min=lo, grid_max=hi)
+                                          grid_min=lo, grid_max=hi, axes=axes)
         return clipped_XY
 
     @classmethod
-    def grid_bounds(cls, prf_space):
-        """(min, max) of every parameter over the search grid's points (host arrays)."""
+    def grid_bounds(cls, prf_space, prf_model=None):
+        """(min, max, axes) of the search grid for the trust region: min and max of every parameter over the grid's
+        points (host arrays), NaN for the columns outside the model's ``unbounded_columns`` so that steps past the
+        grid edge are limited there too, and the grid's values per parameter (local steps on non-uniform axes)."""
         points = prf_space.multi_dim_points_cpu
-        return points.min(axis=0), points.max(axis=0)
+        lo, hi = points.min(axis=0), points.max(axis=0)
+        cols = getattr(prf_model, "unbounded_columns", None)
+        if cols is not None:
+            bounded = np.setdiff1d(np.arange(len(lo)), cols)
+            lo[bounded] = hi[bounded] = np.nan
+        return lo, hi, prf_space.get_grid_axes()
 
     @classmethod
     def get_valid_refined_data(cls, refined_matching_results_XY, Y_signals_gpu, O_gpu, prf_model, stimulus, coarse_e,  best_fit_proj , coarse_pRF_estimations, cfg, grid_steps, grid_bounds=None):
@@ -379,6 +397,7 @@ class GEMpRFAnalysis:
         coarse_error_vector = cp.asnumpy(coarse_e[cp.arange(coarse_e.shape[0]), cp.asarray(best_fit_proj)])
         diff = refined_error_vector - coarse_error_vector
         worse_error_mask = (~np.isnan(diff)) & (diff < 0)  # unchanged expression / behaviour
+        worse_error_mask |= cp.asnumpy(prf_model.infeasible(refined_matching_results_XY))  # outside the model's definition
 
         # zero-signal reverts are handled implicitly (an all-zero refined timecourse means
         # the pRF drifted out of the aperture -> caught by the worse-error / too-far reasons, with
@@ -456,6 +475,7 @@ class GEMpRFAnalysis:
             "x_too_far": 0,
             "y_too_far": 0,
             "sigma_too_far": 0,
+            "exponent_too_far": 0,
             "zero_signal": int(zero_mask.sum()),
             "on_grid": int(revert_mask.sum()),
         }
@@ -637,10 +657,9 @@ class GEMpRFAnalysis:
         surround/centre amplitude ratio."""
         fit = prf_analysis.dog_fit
         timer = timer if timer is not None else PhaseTimer(enabled=False)
-        grid_steps, grid_bounds = prf_space.get_grid_steps(), cls.grid_bounds(prf_space)
+        grid_steps, grid_bounds = prf_space.get_grid_steps(), cls.grid_bounds(prf_space, prf_model)
         points = prf_space.multi_dim_points_cpu
-        stats = {key: 0 for key in ("total", "worse_error", "nan_refined", "x_too_far", "y_too_far", "sigma_too_far",
-                                    "zero_signal", "on_grid")}
+        stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
         fb_parts, params_parts, r2_parts, ratio_parts = ([], [], []), [], [], []
 
         Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
@@ -660,7 +679,7 @@ class GEMpRFAnalysis:
                     refined = cls.apply_trust_region(refined, params, grid_steps, cfg, grid_bounds)
                     e_new, _ = fit.score_at(Y, O_gpu, refined, stimulus, cfg)
                     worse = cp.asnumpy(~(e_new >= e_grid))                        # NaN (no signal) counts as worse
-                    worse |= np.abs(refined[:, 3]) <= np.abs(refined[:, 2])       # no longer a DoG: surround not wider
+                    worse |= prf_model.infeasible(refined)                        # no longer a DoG: surround not wider
                     params, batch_stats, records = cls.apply_grid_fallback(refined, params, grid_steps, worse_error_mask=worse, prf_model=prf_model)
                 for key in stats:
                     stats[key] += batch_stats[key]
@@ -678,7 +697,7 @@ class GEMpRFAnalysis:
             del P, Y
 
         params = np.concatenate(params_parts)
-        records = cls._finalize_fallback_records(*fb_parts, num_params=4, param_columns=prf_model.output_columns)
+        records = cls._finalize_fallback_records(*fb_parts, num_params=4, param_columns=prf_model.fit_columns)
         return params, np.concatenate(r2_parts)[:, None], stats, records, {"sigma2": params[:, 3], "surround_amplitude_ratio": np.concatenate(ratio_parts)}
 
     @classmethod
@@ -689,10 +708,8 @@ class GEMpRFAnalysis:
 
         # per-dimension grid spacing (cached on prf_space) and per-run fallback counters
         grid_steps = prf_space.get_grid_steps()
-        grid_bounds = cls.grid_bounds(prf_space)  # trust region: no limit outward from the grid edge
-        grid_fallback_stats = {key: 0 for key in ("total", "worse_error", "nan_refined",
-                                                  "x_too_far", "y_too_far", "sigma_too_far",
-                                                  "zero_signal", "on_grid")}
+        grid_bounds = cls.grid_bounds(prf_space, prf_model)  # trust region: no limit outward from the grid edge
+        grid_fallback_stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
         # per-vertex rejection detail for the h5 /grid_fallback group (only flagged vertices)
         fb_index_parts, fb_reason_parts, fb_refined_parts = [], [], []
 
@@ -802,8 +819,10 @@ class GEMpRFAnalysis:
 
         grid_fallback_records = cls._finalize_fallback_records(fb_index_parts, fb_reason_parts, fb_refined_parts,
                                                                num_params=int(np.asarray(grid_steps).shape[0]),
-                                                               param_columns=prf_model.output_columns)
-        return valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records, {}
+                                                               param_columns=prf_model.fit_columns)
+        params = prf_model.to_output(cp.asnumpy(valid_refined_prf_points_XY))
+        extra_outputs = {name: params[:, col] for col, name in enumerate(prf_model.output_columns) if col >= 3}
+        return valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records, extra_outputs
 
     ##########################################################---------------------------------RUN---------------------------------################################################
     @classmethod
@@ -831,8 +850,8 @@ class GEMpRFAnalysis:
 
     @classmethod
     def concatenated_run(cls, cfg, prf_model, prf_space, report):
-        if prf_model.model_type == SelectedPRFModel.DoG:
-            raise NotImplementedError("the dog model supports individual runs only (concatenated runs: not yet)")
+        if prf_model.model_type in (SelectedPRFModel.DoG, SelectedPRFModel.CSS):
+            raise NotImplementedError(f"the {cfg.pRF_model_details['model']} model supports individual runs only (concatenated runs: not yet)")
         # cfg = GEMpRFAnalysis.load_config(config_filepath=config_filepath) # load default config
         default_gpu_id = ggm.get_instance().default_gpu_id
         refinefit_on_gpu = cfg.is_refinefit_on_gpu & cfg.refine_fitting_enabled
@@ -906,7 +925,7 @@ class GEMpRFAnalysis:
         # grid spacing used by the refined-fit -> grid fallback (verbose only)
         grid_steps = prf_space.get_grid_steps()
         if cfg.refine_fitting_enabled:
-            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.output_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
+            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.fit_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
 
         counter = 0
         for concatenate_block_info in required_concatenations_info:
@@ -955,9 +974,7 @@ class GEMpRFAnalysis:
         estimate_parts, r2_parts = [], []
         timer = timer if timer is not None else PhaseTimer(enabled=False)
         grid_steps = prf_space.get_grid_steps()
-        block_fallback_stats = {key: 0 for key in ("total", "worse_error", "nan_refined",
-                                                   "x_too_far", "y_too_far", "sigma_too_far",
-                                                   "zero_signal", "on_grid")}
+        block_fallback_stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
         # per-vertex rejection detail for the h5 /grid_fallback group (only flagged vertices)
         fb_index_parts, fb_reason_parts, fb_refined_parts = [], [], []
         # Collect Y-Signals
@@ -1054,7 +1071,7 @@ class GEMpRFAnalysis:
                 # so reverted vertices get the correct grid-point timecourse below.
                 coarse_pRF_estimations = (prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_gpu)[isResultOnGPU][best_fit_proj]
                 refined_matching_results_XY = cls.apply_trust_region(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, cfg,
-                                                                     cls.grid_bounds(prf_space))
+                                                                     cls.grid_bounds(prf_space, prf_model))
                 refined_matching_results_XY, batch_fallback_stats, batch_fallback_records = cls.apply_grid_fallback(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, prf_model=prf_model)
                 for key in block_fallback_stats:
                     block_fallback_stats[key] += batch_fallback_stats[key]
@@ -1116,7 +1133,7 @@ class GEMpRFAnalysis:
 
         block_fallback_records = cls._finalize_fallback_records(fb_index_parts, fb_reason_parts, fb_refined_parts,
                                                                 num_params=int(np.asarray(grid_steps).shape[0]),
-                                                                param_columns=prf_model.output_columns)
+                                                                param_columns=prf_model.fit_columns)
 
         # Write the full results of the current concatenation block to file
         block_params_xy = prf_model.to_output_xy_sigma(np.concatenate(estimate_parts, axis=0))
@@ -1130,7 +1147,7 @@ class GEMpRFAnalysis:
             stimulus_filepath=cfg.stimulus.get('directory', cfg.stimulus.get('filepath', '')),
             run_type='concatenated',
             duration_sec=time.time() - start_time,
-            grid_steps=prf_model.to_output_xy_sigma(np.atleast_2d(grid_steps))[0],
+            grid_steps=prf_model.output_grid_steps(grid_steps),
             grid_fallback_records=block_fallback_records,
             extra_params=None if coverage is None else {"stimulus_coverage": coverage},
         )
@@ -1209,7 +1226,7 @@ class GEMpRFAnalysis:
         # grid spacing used by the refined-fit -> grid fallback (verbose only)
         grid_steps = prf_space.get_grid_steps()
         if cfg.refine_fitting_enabled:
-            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.output_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
+            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.fit_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
 
         # pRF Estimations
         file_processed_counter = 1
@@ -1263,7 +1280,7 @@ class GEMpRFAnalysis:
                     stimulus_filepath=os.path.join(stimulus_info.stimulus_dir, stimulus_info.stimulus_filename),
                     run_type='individual',
                     duration_sec=time.time() - start_time,
-                    grid_steps=prf_model.to_output_xy_sigma(np.atleast_2d(grid_steps))[0],
+                    grid_steps=prf_model.output_grid_steps(grid_steps),
                     grid_fallback_records=grid_fallback_records,
                     extra_params={**extra_outputs, **({} if coverage is None else {"stimulus_coverage": coverage})},
                 )

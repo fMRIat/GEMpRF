@@ -33,10 +33,19 @@ class PRFModel(metaclass=abc.ABCMeta):
     size_columns = (2,)
     #: grid-fallback reason bit name for each parameter column (see GEMpRFAnalysis.FALLBACK_REASON_BITS)
     fallback_axis_bits = ("x_too_far", "y_too_far", "sigma_too_far")
-    #: results-file field for each parameter column
+    #: results-file field for each output column (to_output)
     output_columns = ("Centerx0", "Centery0", "sigmaMajor")
+    #: parameter columns whose fine-fit step may run without limit outward from the grid edge (None: all)
+    unbounded_columns = None
     #: parameters per point the CUDA kernels read (x, y, sigma)
     kernel_num_dimensions = 3
+    #: True for a model that is nonlinear before the HRF (CSS): its signals are built from the stimulus before the
+    #: HRF through ``neural_response`` (SignalSynthesizer.compute_signals_batches)
+    nonlinear_before_hrf = False
+
+    def infeasible(self, params):
+        """(N,) bool: refined parameters outside the model's definition; the fine fit reverts those to the grid."""
+        return np.zeros(len(params), dtype=bool)
 
     def kernel_points(self, points):
         """Grid/refined points (N, num_dimensions) as the CUDA kernels read them (N, kernel_num_dimensions)."""
@@ -45,6 +54,20 @@ class PRFModel(metaclass=abc.ABCMeta):
     def to_output_xy_sigma(self, params):
         """(N, num_dimensions) parameters as the results files' (Centerx0, Centery0, sigmaMajor) columns."""
         return params
+
+    @property
+    def fit_columns(self):
+        """Names of the fitted parameter columns (grid, fine fit, fallback records); the output columns unless the
+        model is fitted in other coordinates (CSS)."""
+        return self.output_columns
+
+    def to_output(self, params):
+        """(N, num_dimensions) fitted parameters as the ``output_columns``."""
+        return params
+
+    def output_grid_steps(self, steps):
+        """Grid steps (num_dimensions,) as the results files' x, y, sigma steps."""
+        return self.to_output_xy_sigma(np.atleast_2d(steps))[0]
 
     @classmethod
     def __subclasshook__(cls, subclass):

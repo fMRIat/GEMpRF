@@ -103,3 +103,18 @@ def test_steps_outward_from_the_grid_edge_are_not_limited():
     # a mixed step: outward in sigma (free) and 2 steps inward in x (limited) -> scaled by 1/2
     out, _ = trust_region_clip(np.array([[13.5, 0.0, 5.0]]), np.array([[12.5, 0.0, 7.0]]), STEPS, 1.0, lo, hi)
     assert np.allclose(out, [[13.0, 0.0, 6.0]])
+
+
+def test_steps_on_a_non_uniform_axis_are_the_local_grid_steps():
+    """A log-spaced axis (DoG surround): one step is the distance to the neighbouring grid value in the step's
+    direction, not the median spacing; uniform axes keep ``steps`` exactly."""
+    from gem.core.quadratic_refine import local_steps
+    xy, sur = np.linspace(-2.0, 2.0, 5), np.geomspace(1.0, 16.0, 5)          # 1, 2, 4, 8, 16
+    axes, steps = [xy, xy, sur], np.array([1.0, 1.0, np.median(np.diff(sur))])
+    start = np.array([[0.0, 0.0, 8.0], [0.0, 0.0, 8.0], [0.0, 0.0, 1.0]])
+    theta = np.array([[0.0, 0.0, 30.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.5]])
+    assert np.allclose(local_steps(axes, start, theta, steps), [[1, 1, 8], [1, 1, 4], [1, 1, 1]])
+    out, _ = trust_region_clip(start, theta, steps, 1.0, axes=axes)
+    assert np.allclose(out[:, 2], [16.0, 4.0, 0.5])         # 8 -> 30 clipped to 16 (step 8), 8 -> 2 to 4 (step 4)
+    assert np.array_equal(trust_region_clip(start, theta, [1.0, 1.0, 3.0], 1.0, axes=[xy, xy, xy])[0],
+                          trust_region_clip(start, theta, [1.0, 1.0, 3.0], 1.0)[0])

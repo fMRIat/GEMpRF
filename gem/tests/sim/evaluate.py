@@ -20,12 +20,19 @@ import sys
 import h5py
 import numpy as np
 
+from . import reference as ref
+
 #: GEM output field per reference parameter, per model
 ESTIMATE_FIELDS = {
     "gaussian_2d": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor"},
     "gaussian_1d": {"mu": "Centerx0", "sigma": "sigmaMajor"},
     "dog": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma_center": "sigmaMajor", "sigma_surround": "sigma2"},
+    "css": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor", "n": "exponent"},
 }
+
+#: coordinates GEM fits a model in, where they differ from its parameters: errors are scored there, against the
+#: grid steps of those axes (CSS: Kay's size, well determined, and log n, hardly determined by a bar stimulus)
+FIT_COORDINATES = {"css": (("mu_x", "mu_y", "size", "log_n"), ref.css_size_log_n)}
 
 #: coverage below this marks an estimate as weakly identifiable (gem.core.coverage)
 COVERAGE_THRESHOLD = 0.8
@@ -72,6 +79,8 @@ def interior_mask(model, P, stim_radius):
     """
     if model in ("gaussian_2d", "dog"):          # DoG: by its centre
         return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] <= stim_radius
+    if model == "css":                           # by Kay's pRF size sigma / sqrt(n)
+        return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] / np.sqrt(P[:, 3]) <= stim_radius
     if model == "gaussian_1d":
         return np.abs(P[:, 0]) + 2.0 * P[:, 1] <= stim_radius
     return np.ones(len(P), dtype=bool)
@@ -107,13 +116,16 @@ def dataset_metrics(truth, est):
     fields = ESTIMATE_FIELDS[model]
     P = truth["params"]
     n = len(P)
-    steps = np.array([np.mean(np.diff(truth[f"axis_{k}"])) for k in names])
     E = np.stack([est[fields[k]][:n] for k in names], axis=1)
+    radius = float(truth["stim_radius"]) if "stim_radius" in truth else 10.0
+    inner = interior_mask(model, P, radius)
+    if model in FIT_COORDINATES:
+        names, to_fit = FIT_COORDINATES[model]
+        P, E = to_fit(P), to_fit(E)
+    steps = np.array([np.mean(np.diff(truth[f"axis_{k}"])) for k in names])
     reverted = np.zeros(n, dtype=bool)
     if "_fallback_index" in est:
         reverted[np.asarray(est["_fallback_index"], dtype=int)] = True
-    radius = float(truth["stim_radius"]) if "stim_radius" in truth else 10.0
-    inner = interior_mask(model, P, radius)
 
     m = _block(P, E, steps, names, reverted)
     m["interior"] = _block(P[inner], E[inner], steps, names, reverted[inner])
@@ -166,6 +178,8 @@ def feasibility(model, est, n):
     if model == "dog":
         out["surround_not_wider"] = int(np.count_nonzero(est["sigma2"][:n] <= est["sigmaMajor"][:n]))
         out["surround_not_suppressive"] = int(np.count_nonzero(est["surround_amplitude_ratio"][:n] > 0))
+    if model == "css":
+        out["exponent_not_positive"] = int(np.count_nonzero(est["exponent"][:n] <= 0))
     out["r2_flagged"] = int(np.count_nonzero(flagged))                  # reported, not a violation by itself
     return out
 
@@ -174,7 +188,7 @@ def r2_consistency(truth, est, Y, out_dir):
     """Largest |R2 written by GEM - R2 of the best fit at GEM's written parameters|, the latter computed with
     the independent reference. Small means the written parameters and the written fit quality belong together."""
     from . import fixtures, reference as ref
-    from gem.core import dog
+    from gem.core import two_amplitudes
 
     with open(os.path.join(out_dir, "manifest.json")) as f:
         manifest = json.load(f)
@@ -186,7 +200,10 @@ def r2_consistency(truth, est, Y, out_dir):
     if model == "dog":
         s_c, _ = ref.unit_signals(E[:, [0, 1, 2]], stim)
         s_s, _ = ref.unit_signals(E[:, [0, 1, 3]], stim)
-        e = dog.score(np.sum(yp * s_c, 1), np.sum(yp * s_s, 1), np.sum(s_c * s_s, 1))[0]
+        e = two_amplitudes.score(np.sum(yp * s_c, 1), np.sum(yp * s_s, 1), np.sum(s_c * s_s, 1), second_sign=-1)[0]
+    elif model == "css":
+        s = ref.project_out(ref.predict(model, E, np.ones((n, 1)), stim), Q)
+        e = np.sum(yp * s, 1) / np.linalg.norm(s, axis=1)
     else:
         s, _ = ref.unit_signals(ref.as_2d_params(model, E), stim)
         e = np.sum(yp * s, 1)

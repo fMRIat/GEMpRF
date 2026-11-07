@@ -20,8 +20,12 @@ from . import reference as ref
 
 @dataclass
 class GridSpec:
-    axes: dict                      # name -> 1-D array, in the model's parameter order
+    axes: dict                      # name -> 1-D array, in the order of GEM's fitted parameters
     valid: object = None            # callable(points (n, d)) -> bool mask, or None
+    to_params: object = None        # callable(points) -> the model's parameters, if GEM fits other coordinates
+
+    def params(self, pts):
+        return pts if self.to_params is None else self.to_params(pts)
 
     @property
     def names(self):
@@ -61,6 +65,11 @@ def default_grid(model, radius=13.5, n_xy=51):
         return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_center": np.linspace(0.5, 5.0, 8),
                          "sigma_surround": np.geomspace(1.0, 16.0, 16)},
                         valid=lambda P: disc(radius)(P) & (P[:, 3] > P[:, 2]))
+    if model == "css":
+        xy = np.linspace(-radius, radius, n_xy)
+        # GEM's CSS grid is in Kay's coordinates (gem.model.prf_css_model): sizes covering the measured 0.8-3 deg
+        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "size": np.linspace(0.2, 3.0, 8),
+                         "log_n": np.log(np.geomspace(0.05, 1.0, 8))}, valid=disc(radius), to_params=ref.css_from_size_log_n)
     if model == "gaussian_1d":
         # GEM's 1-D grid: num_horizontal_prfs positions over +-radius, |mu| < radius; the 2-D sigmas
         return GridSpec({"mu": np.linspace(-radius, radius, n_xy), "sigma": np.linspace(0.5, 5.0, 8)},
@@ -77,20 +86,25 @@ def inside(model, radius):
 # Truth sets
 # --------------------------------------------------------------------------------------------------
 
-def on_grid(grid: GridSpec, n, rng, within=None):
-    """n distinct valid grid points; ``within`` optionally restricts them (predicate on points)."""
+def _draw(grid: GridSpec, n, rng, within):
+    """n distinct valid grid points (grid coordinates) whose model parameters satisfy ``within``."""
     pts = grid.points()
     if within is not None:
-        pts = pts[within(pts)]
+        pts = pts[within(grid.params(pts))]
     return pts[rng.choice(len(pts), size=min(n, len(pts)), replace=False)]
 
 
+def on_grid(grid: GridSpec, n, rng, within=None):
+    """n distinct valid grid points, as model parameters; ``within`` optionally restricts them (predicate on them)."""
+    return grid.params(_draw(grid, n, rng, within))
+
+
 def off_grid(grid: GridSpec, n, rng, within=None, margin=0.15):
-    """n points uniform within grid cells, at least ``margin`` cell widths from the cell edges."""
+    """n points uniform within grid cells, at least ``margin`` cell widths from the cell edges (model parameters)."""
     names = grid.names
     out = []
     while sum(len(o) for o in out) < n:
-        base = on_grid(grid, 4 * n, rng, within)
+        base = _draw(grid, 4 * n, rng, within)
         frac = rng.uniform(margin, 1.0 - margin, size=base.shape)
         steps = []
         for name in names:
@@ -105,9 +119,9 @@ def off_grid(grid: GridSpec, n, rng, within=None, margin=0.15):
         if grid.valid is not None:
             ok &= grid.valid(cand)
         if within is not None:
-            ok &= within(cand)
+            ok &= within(grid.params(cand))
         out.append(cand[ok])
-    return np.concatenate(out)[:n]
+    return grid.params(np.concatenate(out)[:n])
 
 
 def hard_cases(model, stim_radius=10.0):
@@ -118,6 +132,12 @@ def hard_cases(model, stim_radius=10.0):
             "small_sigma": (np.array([[2.0, 0.25], [-4.0, 0.35]]), [[1.0]]),
             "aperture_edge": (np.array([[r * 0.95, 1.0], [-r, 1.0], [r * 1.15, 1.0]]), [[1.0]]),
             "large_sigma": (np.array([[0.0, 8.0], [3.0, 6.0]]), [[1.0]]),
+        }
+    if model == "css":
+        return {
+            "linear": (np.array([[2.0, 1.0, 1.0, 1.0]]), [[1.0]]),                     # n = 1: a Gaussian
+            "below_grid_exponent": (np.array([[2.0, 1.0, 0.25, 0.03]]), [[1.0]]),
+            "aperture_edge": (np.array([[r * 0.85, 0.0, 0.5, 0.2], [0.0, -r * 0.9, 0.5, 0.2]]), [[1.0]]),
         }
     if model == "dog":
         a = [[1.0, DOG_SURROUND_AMPLITUDE[1]]]                                      # strongest measured surround
@@ -146,8 +166,17 @@ DOG_SIGMA_RATIO = (5.0, 10.0)
 DOG_SURROUND_AMPLITUDE = (0.03, 0.08)
 
 
+# Measured CSS pRFs, Kay, Winawer, Mezer & Wandell 2013 (J Neurophysiol 110:481, Fig. 7: V1-hV4): median exponent
+# 0.32 (V1), 0.10 (V2), ~0.06 (V3, hV4); pRF size sigma / sqrt(n) at 5 deg eccentricity ~0.85 (V1) to ~3 deg (hV4).
+CSS_EXPONENT = (0.05, 0.4)
+CSS_SIGMA_SIZE = (0.8, 3.0)
+
+
 def plausible(model):
     """Predicate restricting truths to measured pRFs (None: no restriction)."""
+    if model == "css":
+        (n0, n1), (z0, z1) = CSS_EXPONENT, CSS_SIGMA_SIZE
+        return lambda P: (P[:, 3] >= n0) & (P[:, 3] <= n1) & (P[:, 2] >= z0 * np.sqrt(P[:, 3])) & (P[:, 2] <= z1 * np.sqrt(P[:, 3]))
     if model != "dog":
         return None
     (c0, c1), (r0, r1) = DOG_CENTER_SIGMA, DOG_SIGMA_RATIO

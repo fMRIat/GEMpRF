@@ -24,6 +24,7 @@ import numpy as np
 from gem.model.prf_gaussian_model import PRFGaussianModel
 from gem.model.prf_gaussian_1d_model import PRFGaussian1DModel
 from gem.model.prf_DoG_model import PRFDoGModel
+from gem.model.prf_css_model import PRFCSSModel
 from gem.space.PRFSpace import PRFSpace
 from gem.model.selected_prf_model import SelectedPRFModel
 from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
@@ -166,6 +167,9 @@ def run_selected_program(selected_program, config_filepath):
         prf_model = PRFGaussian1DModel(visual_field_radius=np.max(np.abs(spatial_points_xy)))
     elif selected_prf_model == SelectedPRFModel.DoG:
         prf_model = PRFDoGModel(visual_field_radius=np.max(spatial_points_xy))
+    elif selected_prf_model == SelectedPRFModel.CSS:
+        prf_model = PRFCSSModel(visual_field_radius=np.max(spatial_points_xy),
+                                fixed_exponent=cfg.default_exponents.get("fixed_exponent"))
 
     # additional dimensions
     if selected_program == SelectedProgram.GEMAnalysis:

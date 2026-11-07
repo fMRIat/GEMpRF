@@ -169,6 +169,12 @@ class ConfigurationWrapper:
         cls.default_surround_sigmas = {"num_sigmas": 16, "min_sigma": 1.0, "max_sigma": 16.0}
         cls.default_surround_sigmas.update(cls.parse_attrs(cls.search_space.get("default_surround_sigmas"), {
             "num_sigmas": int, "min_sigma": float, "max_sigma": float}))
+        # CSS model only: exponents, log-spaced (absent -> 8 values from 0.05 to 1; Kay et al. 2013: V1 ~0.3, V2-hV4 ~0.06-0.1)
+        # fixed_exponent: n held at this value instead of fitted (absent or empty -> fitted)
+        cls.default_exponents = {"num_exponents": 8, "min_exponent": 0.05, "max_exponent": 1.0, "fixed_exponent": None}
+        cls.default_exponents.update(cls.parse_attrs(cls.search_space.get("default_exponents"), {
+            "num_exponents": int, "min_exponent": float, "max_exponent": float,
+            "fixed_exponent": lambda v: float(v) if v.strip() else None}))
 
         # default hrf
         cls.default_hrf = cls.parse_attrs(cls.search_space.get("default_hrf"), {

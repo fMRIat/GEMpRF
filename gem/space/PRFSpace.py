@@ -120,17 +120,15 @@ class PRFSpace:
         if self.__grid_steps is not None:
             return self.__grid_steps
 
-        def _spacing(values):
-            unique_values = np.unique(np.asarray(values).ravel())
-            return float(np.median(np.diff(unique_values))) if unique_values.size > 1 else 0.0
-
-        # Derived from the small 1-D generators (spatial x/y columns + each extra dimension),
-        # NOT from a full copy of the multi-dim point cloud, so this stays cheap.
-        steps = [_spacing(self.points_xy[:, col]) for col in range(self.points_xy.shape[1])]
-        steps += [_spacing(dim) for dim in self.extra_dimensions]
-
+        steps = [float(np.median(np.diff(a))) if a.size > 1 else 0.0 for a in self.get_grid_axes()]
         self.__grid_steps = np.array(steps, dtype=np.float64)
         return self.__grid_steps
+
+    def get_grid_axes(self):
+        """Sorted unique grid values per dimension ([x, y, extra dimensions...]), from the small 1-D generators
+        (spatial x/y columns + each extra dimension), NOT from a full copy of the multi-dim point cloud."""
+        return ([np.unique(np.asarray(self.points_xy[:, col]).ravel()) for col in range(self.points_xy.shape[1])]
+                + [np.unique(np.asarray(dim).ravel()) for dim in self.extra_dimensions])
 
     @staticmethod
     def make_extra_dimensions(*args):
