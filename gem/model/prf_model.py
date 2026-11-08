@@ -40,6 +40,9 @@ class PRFModel(metaclass=abc.ABCMeta):
     amplitude_ratio_output = None
     #: False for a model without derived derivatives: no derivative signals, the fine fit uses the score values alone
     has_derivatives = True
+    #: True for a model that may use the staged search (config staged_search; gem.fitting.staged_fit): its first extra
+    #: axis is a pRF size, so a Gaussian search over (positions x those sizes) seeds it
+    stageable = False
 
     #: dimensions of the pRF centre (2: x, y; 1: a position on a 1-D stimulus axis)
     num_spatial_dimensions = 2

@@ -23,6 +23,7 @@ from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 
 class PRFEllipticalModel(PRFGaussianModel):
     config_name = "elliptical_gaussian"
+    stageable = True
     kernel_num_dimensions = 5
     size_columns = (2,)
     unbounded_columns = (0, 1, 2)                     # the ellipticity at most one step past the largest aspect ratio

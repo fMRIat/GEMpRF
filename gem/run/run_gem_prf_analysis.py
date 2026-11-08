@@ -33,7 +33,8 @@ from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
 from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
 from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
-from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives
+from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals
+from gem.fitting.staged_fit import StagedFit
 from gem.analysis.prf_analysis import PRFAnalysis
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 from gem.utils import oom_retry
@@ -255,6 +256,8 @@ class GEMpRFAnalysis:
         linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit)."""
         segments = prf_model.signal_models(prf_space)
         with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives
+        if cfg.staged_search["enable"] and prf_model.stageable:
+            return cls.build_staged_fit(cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives)
         precomputed = with_derivatives and cfg.refine_derivatives == "precomputed"
         S_batches, dS_batches_list = [], None
         for model, space in segments:
@@ -268,6 +271,27 @@ class GEMpRFAnalysis:
         if prf_model.linear_amplitudes == 1:
             return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg)
         return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg)
+
+    @classmethod
+    def build_staged_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives):
+        """The staged search (gem.fitting.staged_fit): a Gaussian fit over (the model's positions x its sizes) with
+        precomputed signals seeds the model's fit, whose signals and derivatives are synthesized on demand."""
+        gaussian = PRFGaussianModel(visual_field_radius=np.max(np.abs(prf_space.points_xy)))
+        seed_space = PRFSpace(prf_space.points_xy, PRFSpace.make_extra_dimensions(np.asarray(prf_space.extra_dimensions[0])))
+        seed_space.convert_spatial_to_multidim()
+        seed_space.keep_validated_sampling_points(gaussian.get_validated_sampling_points_indices)
+        S, _ = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=seed_space, prf_model=gaussian, stimulus=stimulus,
+                                                   cfg=cfg, derivatives=False)
+        seed = OneAmplitudeFit(seed_space, gaussian, S, None, O_gpu, stimulus, cfg)
+        source = OnDemandSignals(segments, O_gpu, stimulus, cfg)
+        derivatives = OnDemandDerivatives(segments, O_gpu, stimulus, cfg) if with_derivatives else None
+        if prf_model.linear_amplitudes == 1:
+            inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, O_gpu, stimulus, cfg, source=source)
+        else:
+            inner = TwoAmplitudeFit(prf_space, prf_model, segments, None, derivatives, O_gpu, stimulus, cfg, source=source)
+        Logger.print_green_message(f"Staged search: Gaussian grid of {len(seed_space.multi_dim_points_cpu)} points, then the "
+                                   f"{prf_model.config_name} grid within +-{cfg.staged_search['window_steps']} steps", print_file_name=False)
+        return StagedFit(inner, seed, prf_space, cfg.staged_search["window_steps"])
 
     @classmethod
     def cut_low_coverage_grid_points(cls, cfg, prf_space, prf_model, stimuli):

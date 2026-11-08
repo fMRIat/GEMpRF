@@ -10,13 +10,17 @@ The model declares its regressors: ``regressor_columns`` (signal columns of each
 ``regressor_derivatives`` (which derivative of the signal models each parameter is, per regressor; None where the
 parameter does not move it) and ``regressor_points`` (the signal model and points of each regressor at given
 parameters).
+
+Without precomputed signals (``S_batches`` None, staged search: gem.fitting.staged_fit) the projections, correlations
+and regressor signals come from ``source`` (synthesized for the requested grid points only), and the search's state is
+(None, winner score).
 """
 import numpy as np
 import cupy as cp
 
 from gem.core import two_amplitudes
 from gem.core._xp import array_namespace
-from gem.fitting.derivatives import take_columns
+from gem.fitting.derivatives import scores_at, take_columns
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
@@ -56,13 +60,15 @@ class TwoAmplitudeFit:
     CHUNK = 1 << 16
     on_gpu = False                       # winners, fine fit and estimates on the host
 
-    def __init__(self, prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg):
-        self.space, self.model, self.S, self.derivatives = prf_space, prf_model, S_batches, derivatives
+    def __init__(self, prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg, source=None):
+        self.space, self.model, self.S, self.derivatives, self.source = prf_space, prf_model, S_batches, derivatives, source
         self.signal_models = [model for model, _ in segments]
         self.O, self.stimulus, self.cfg = O_gpu, stimulus, cfg
-        self.num_signals = int(sum(b.shape[1] for b in S_batches))
+        self.num_signals = int(sum(b.shape[1] for b in S_batches)) if S_batches is not None else len(prf_space.multi_dim_points_cpu)
         self.cols = prf_model.regressor_columns(prf_space, [space for _, space in segments])
         self.layout = prf_model.regressor_derivatives
+        if S_batches is None:
+            return
         with cp.cuda.Device(ggm.get_instance().default_gpu_id):
             self.cols_gpu = [cp.asarray(c) for c in self.cols]
             c1, c2 = self.cols
@@ -82,6 +88,35 @@ class TwoAmplitudeFit:
     def grid_points(self, winners):
         return self.space.multi_dim_points_cpu[winners]
 
+    def _signals(self, cols):
+        return take_columns(self.S, cols) if self.S is not None else self.source.signals(cols)
+
+    def _pair_terms_at(self, Y, columns, chunk=1 << 15):
+        """p_1, p_2 (y . s' of each regressor) and r = s'_1 . s'_2 at the per-vertex grid columns ``columns`` (V, n),
+        from the on-demand source (each unique grid point synthesized once; invalid columns: p = -inf, r = 0)."""
+        valid = columns >= 0
+        unique, inverse = np.unique(columns[valid], return_inverse=True)
+        rows, inverse = np.nonzero(valid)[0], inverse.ravel()
+        flat = cp.asarray(np.flatnonzero(valid))
+        p = [cp.full(columns.shape, -cp.inf) for _ in range(2)]
+        r = cp.zeros(columns.shape)
+        for start in range(0, len(unique), chunk):
+            sel = np.flatnonzero((inverse >= start) & (inverse < start + chunk))
+            if sel.size == 0:
+                continue
+            S1, S2 = (self.source.signals(c[unique[start:start + chunk]]) for c in self.cols)
+            at, sub = cp.asarray(rows[sel]), cp.asarray(inverse[sel] - start)
+            for k, S in enumerate((S1, S2)):
+                p[k].ravel()[flat[cp.asarray(sel)]] = GridFit._fold_positive_infinity(Y.T @ S)[at, sub]
+            r.ravel()[flat[cp.asarray(sel)]] = cp.sum(S1 * S2, axis=0)[sub]
+        return p[0], p[1], r
+
+    def candidate_scores(self, Y, columns):
+        """Score (V, n) at the per-vertex grid columns ``columns`` (-1 -> -inf), from the on-demand source."""
+        p_1, p_2, r = self._pair_terms_at(Y, np.asarray(columns))
+        e = two_amplitudes.score(p_1, p_2, r, second_sign=self.model.second_sign, xp=cp)[0]
+        return cp.where(cp.asarray(np.asarray(columns) >= 0) & cp.isfinite(e), e, -cp.inf)
+
     def neighbour_vectors(self, Y, state, columns):
         """[e, de/dtheta] (V, n, d + 1) at the grid points ``columns`` (V, n; -1 = no neighbour); [e] (V, n, 1)
         for a model without derivatives."""
@@ -89,10 +124,15 @@ class TwoAmplitudeFit:
         valid = columns >= 0
         c0 = np.where(valid, columns, 0)
         sig = [c[c0] for c in self.cols]                                               # (V, n) signal columns
-        rows = cp.arange(P.shape[0])[:, None]
-        p = [P[rows, cp.asarray(s)] for s in sig]
+        if P is not None:
+            rows = cp.arange(P.shape[0])[:, None]
+            p = [P[rows, cp.asarray(s)] for s in sig]
+            r_at = self.r[cp.asarray(c0)] if self.derivatives is None else None
+        else:
+            p_1, p_2, r_at = self._pair_terms_at(Y, np.where(valid, columns, -1))
+            p = [p_1, p_2]
         if self.derivatives is None:
-            e = two_amplitudes.score(p[0], p[1], self.r[cp.asarray(c0)], second_sign=self.model.second_sign, xp=cp)[0]
+            e = two_amplitudes.score(p[0], p[1], r_at, second_sign=self.model.second_sign, xp=cp)[0]
             return e[..., None]
         zero = cp.zeros_like(p[0])
         dp = [per_parameter(cp.moveaxis(self.derivatives.neighbour_terms(Y, np.where(valid, s, -1)), 0, -1), lay, zero)
@@ -103,7 +143,7 @@ class TwoAmplitudeFit:
             u1, u2 = pairs[0, i:i + self.CHUNK // 8], pairs[1, i:i + self.CHUNK // 8]
             d1, d2 = ([d.T for d in self.derivatives.signals(u)] for u in (u1, u2))
             ds = [[d[k] if k is not None else None for k in lay] for d, lay in zip((d1, d2), self.layout)]
-            r, dr = pair_terms(take_columns(self.S, u1).T, take_columns(self.S, u2).T, *ds, xp=cp)
+            r, dr = pair_terms(self._signals(u1).T, self._signals(u2).T, *ds, xp=cp)
             r_u.append(r)
             dr_u.append(dr)
         num_params = len(self.layout[0])

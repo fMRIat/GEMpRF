@@ -103,7 +103,7 @@ def write_nifti(path, data, tr):
 
 
 def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
-                 min_coverage=None, derivatives=None):
+                 min_coverage=None, derivatives=None, staged=None):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
@@ -114,6 +114,9 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
         root.find(".//refine_fitting").set("trust_region_steps", f"{trust_region:g}")
     if derivatives is not None:
         root.find(".//refine_fitting").set("derivatives", derivatives)
+    if staged is not None:                                         # staged search with this window (grid steps)
+        root.find(".//staged_search").set("enable", "True")
+        root.find(".//staged_search").set("window_steps", str(staged))
     root.find(".//input_datasrc/BIDS").set("enable", "False")
 
     rows, cols = stim.frames.shape[:2]
@@ -232,6 +235,8 @@ def main(argv=None):
                     help="grid cut: drop points whose pRF lies less than this on the stimulus (0 = off); default: template")
     ap.add_argument("--derivatives", default=None, choices=["precomputed", "on_demand"],
                     help="derivative signals for the fine fit; default: config template (precomputed)")
+    ap.add_argument("--staged", type=int, default=None,
+                    help="staged search with this window in grid steps (models that allow it); default: full grid search")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
     args = ap.parse_args(argv)
 
@@ -270,7 +275,8 @@ def main(argv=None):
     if args.model in GEM_MODEL_NAMES:
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
-                           trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives)
+                           trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives,
+                           staged=args.staged)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

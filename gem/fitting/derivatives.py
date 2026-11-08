@@ -10,6 +10,9 @@ The fine fit reads the derivatives of the orthonormalized signals s' only at eac
 ``PrecomputedDerivatives`` is GEM's original way (the whole grid at setup, resident on the GPUs);
 ``OnDemandDerivatives`` synthesizes them per batch for the requested columns only (config
 refine_fitting/@derivatives="on_demand"), which needs no derivative memory at setup.
+
+``OnDemandSignals`` does the same for the signals s' themselves (staged search, gem.fitting.staged_fit), and
+``scores_at`` evaluates y_v . s' at per-vertex columns from it.
 """
 import numpy as np
 import cupy as cp
@@ -45,13 +48,14 @@ class PrecomputedDerivatives:
         return [take_columns(b, cols) for b in self.batches]
 
 
-class OnDemandDerivatives:
+class _OnDemand:
     def __init__(self, segments, O_gpu, stimulus, cfg):
         """``segments``: the fit's signal models [(model, space)]; the signal columns run over them in order."""
         self.segments, self.O, self.stimulus, self.cfg = segments, O_gpu, stimulus, cfg
         self.starts = np.cumsum([0] + [len(space.multi_dim_points_cpu) for _, space in segments])
 
-    def signals(self, cols):
+    def _synthesize(self, cols, derivatives):
+        """[s'] or [ds'/dtheta_k] at the signal columns ``cols``, each (T, len(cols)) on the default GPU."""
         cols = np.asarray(cols)
         segment = np.searchsorted(self.starts, cols, side="right") - 1
         out = None
@@ -60,15 +64,48 @@ class OnDemandDerivatives:
             model, space = self.segments[k]
             points = np.ascontiguousarray(space.multi_dim_points_cpu[cols[sel] - self.starts[k]])
             synth = lambda wrt: SignalSynthesizer.compute_signals_batches(points, None, model, self.stimulus, wrt, cfg=self.cfg)  # noqa: E731
-            dS = [synth(wrt) for wrt in range(model.num_dimensions)]
-            _, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, synth(None), dS, release_inputs=True)
-            part = [take_columns(b, np.arange(len(sel))) for b in dS_prime]
+            dS = [synth(wrt) for wrt in range(model.num_dimensions)] if derivatives else []
+            S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, synth(None), dS, release_inputs=True)
+            part = [take_columns(b, np.arange(len(sel))) for b in (dS_prime if derivatives else [S_prime])]
             with cp.cuda.Device(ggm.get_instance().default_gpu_id):
                 if out is None:
                     out = [cp.empty((p.shape[0], len(cols)), dtype=cp.float64) for p in part]
                 for o, p in zip(out, part):
                     o[:, cp.asarray(sel)] = p
         return out
+
+
+class OnDemandSignals(_OnDemand):
+    def signals(self, cols):
+        return self._synthesize(cols, derivatives=False)[0]
+
+
+def scores_at(Y, signals, columns, chunk=1 << 16):
+    """y_v . s' at the per-vertex signal columns ``columns`` (V, n; -1 -> -inf), (V, n) on the default GPU.
+
+    Each unique column is synthesized once (``signals(cols)`` -> (T, len(cols))), in chunks of ``chunk`` columns, so
+    no (V, unique columns) product is formed."""
+    columns = np.asarray(columns)
+    valid = columns >= 0
+    unique, inverse = np.unique(columns[valid], return_inverse=True)
+    rows, inverse = np.nonzero(valid)[0], inverse.ravel()
+    with cp.cuda.Device(ggm.get_instance().default_gpu_id):
+        out = cp.full(columns.shape, -cp.inf)
+        flat = cp.asarray(np.flatnonzero(valid))
+        values = cp.empty(len(rows))
+        for start in range(0, len(unique), chunk):
+            sel = np.flatnonzero((inverse >= start) & (inverse < start + chunk))
+            if sel.size == 0:
+                continue
+            e = GridFit._fold_positive_infinity(Y.T @ signals(unique[start:start + chunk]))   # degenerate signal: loses
+            values[cp.asarray(sel)] = e[cp.asarray(rows[sel]), cp.asarray(inverse[sel] - start)]
+        out.ravel()[flat] = values
+    return out
+
+
+class OnDemandDerivatives(_OnDemand):
+    def signals(self, cols):
+        return self._synthesize(cols, derivatives=True)
 
     def neighbour_terms(self, Y, columns):
         columns = np.asarray(columns)

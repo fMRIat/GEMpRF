@@ -32,6 +32,7 @@ from gem.space.PRFSpace import PRFSpace
 
 class PRFDNModel(PRFGaussianModel):
     config_name = "dn"
+    stageable = True
     linear_amplitudes = 2
     second_sign = -1                                   # the normalization regressor is subtracted (B >= 0)
     amplitude_ratio_output = "baseline_ratio"

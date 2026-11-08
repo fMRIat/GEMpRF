@@ -224,6 +224,45 @@ class PRFSpace:
         columns = np.where(inside[:, None, :], columns, -1)
         return columns.reshape(len(full), -1)
 
+    def window_columns(self, xy_rows, first_axis_idx, window) -> np.ndarray:
+        """Candidates of GEM's staged search: for each (xy row, index on the first extra axis), the validated columns
+        of the grid points within +-``window`` grid steps in x, y and on the first extra axis, crossed with every value
+        of the other extra axes. Returns a host (len(xy_rows), m) int64 array padded with -1 (outside the grid, or not
+        validated). The xy points must form a regular lattice (GEM's default grid)."""
+        steps = self.get_grid_steps()[:self.points_xy.shape[1]]
+        origin = self.points_xy.min(axis=0)
+        lattice = np.rint((self.points_xy - origin) / np.where(steps > 0, steps, 1.0)).astype(np.int64)
+        if not np.allclose(origin + lattice * steps, self.points_xy, atol=1e-6 * max(1.0, steps.max())):
+            raise NotImplementedError("staged search needs a regular xy grid")
+        shape_xy = lattice.max(axis=0) + 1
+        row_at = np.full(tuple(shape_xy), -1, dtype=np.int64)
+        row_at[tuple(lattice.T)] = np.arange(len(lattice))
+        shape_extra = tuple(len(dim) for dim in self.extra_dimensions)
+        centres, k = np.asarray(first_axis_idx).reshape(-1, 1), 1
+        # a window wider than the grid is the whole grid: cap it, or the candidate arrays grow with the window
+        w_xy = min(window, int(shape_xy.max()) - 1)
+        offsets = np.array(list(itertools.product(range(-w_xy, w_xy + 1), repeat=lattice.shape[1])), dtype=np.int64)
+        cell = lattice[np.asarray(xy_rows)][:, None, :] + offsets[None]                          # (V, O, dims)
+        inside = np.all((cell >= 0) & (cell < shape_xy), axis=2)
+        rows = np.where(inside, row_at[tuple(np.moveaxis(np.clip(cell, 0, shape_xy - 1), 2, 0))], -1)   # (V, O)
+
+        # the first extra axis: +-w steps around the centre; the other axes: every value
+        steps_k = np.array(list(itertools.product(*(range(-min(window, n - 1), min(window, n - 1) + 1)
+                                                    for n in shape_extra[:k]))), dtype=np.int64)       # (A, k)
+        idx = centres[:, None, :] + steps_k[None]                                                     # (V, A, k)
+        first_ok = np.all((idx >= 0) & (idx < np.asarray(shape_extra[:k])), axis=2)                   # (V, A)
+        idx = np.clip(idx, 0, np.asarray(shape_extra[:k]) - 1)
+        rest = np.array(list(itertools.product(*(range(n) for n in shape_extra[k:]))), dtype=np.int64).reshape(-1, len(shape_extra) - k)
+        extra = np.ravel_multi_index((*(idx[:, :, None, j] for j in range(k)), *(r[None, None, :] for r in rest.T)), shape_extra)
+        per_xy = int(np.prod(shape_extra))
+        full = rows[:, :, None, None] * per_xy + extra[:, None, :, :]                             # (V, O, A, R)
+        validated = self.validated_full_indices
+        full_to_validated = np.full(len(self.__all_multi_dim_points_arr_cpu), -1, dtype=np.int64)
+        full_to_validated[validated] = np.arange(len(validated))
+        ok = (rows >= 0)[:, :, None, None] & first_ok[:, None, :, None]
+        columns = np.where(ok, full_to_validated[np.where(ok, full, 0)], -1)
+        return columns.reshape(len(rows), -1)
+
     # validate the multi-dimensional points (e.g. in case of DoG model, sigma2 should be greater than sigma1)
     @property
     def validated_full_indices(self) -> np.ndarray:

@@ -29,6 +29,7 @@ from gem.model.selected_prf_model import SelectedPRFModel
 
 class PRFCSSModel(PRFGaussianModel):
     config_name = "css"
+    stageable = True
     fallback_axis_bits = ("x_too_far", "y_too_far", "sigma_too_far", "exponent_too_far")
     output_columns = ("Centerx0", "Centery0", "sigmaMajor", "exponent")
     fit_columns = ("Centerx0", "Centery0", "size", "log_exponent")
