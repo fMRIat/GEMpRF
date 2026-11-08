@@ -151,29 +151,16 @@ class PRFSpace:
         Returns:
             numpy.ndarray: Array of multidimensional points.
         """
-        num_replications_per_extra_dimension = np.array([len(dim) for dim in self.extra_dimensions])
-        num_multi_dim_points_per_xy_point = np.prod(num_replications_per_extra_dimension)
-        self.__all_multi_dim_points_arr_cpu = np.zeros((len(self.points_xy) * num_multi_dim_points_per_xy_point, self.num_total_dimensions), dtype=np.float64)
-
-        for point_idx in range(len(self.points_xy)):
-            current_point_xy = self.points_xy[point_idx]
-            total_replications = np.prod(num_replications_per_extra_dimension)
-            current_point_replications = np.zeros((total_replications, self.num_total_dimensions))
-            counter = 0
-
-            # Nested loops to generate all combinations of extra dimension indices
-            dim_indices = [0] * len(self.extra_dimensions)
-            for i in range(total_replications):
-                for j in range(len(self.extra_dimensions)):
-                    dim_indices[j] = (i // np.prod(num_replications_per_extra_dimension[j+1:])) % num_replications_per_extra_dimension[j]
-
-                # Fill the replicated points
-                current_point_replications[counter, :self.num_spatial_dimensions] = current_point_xy
-                current_point_replications[counter, self.num_spatial_dimensions:] = [self.extra_dimensions[k][dim_indices[k]] for k in range(len(self.extra_dimensions))]
-                counter += 1
-            self.__all_multi_dim_points_arr_cpu[point_idx * num_multi_dim_points_per_xy_point : (point_idx + 1) * num_multi_dim_points_per_xy_point] = current_point_replications
-                    
-        return self.__all_multi_dim_points_arr_cpu     
+        # every xy point crossed with every combination of the extra dimensions, xy-major and the extra dimensions in C
+        # order (the last fastest). This was a Python loop over all grid points: seconds for a Gaussian grid, but ~22M
+        # iterations for a CSS and ~133M for an elliptical grid on a 301^2 real-data grid (2026-11-08).
+        extra = np.stack(np.meshgrid(*[np.asarray(d, dtype=np.float64) for d in self.extra_dimensions], indexing="ij"),
+                         axis=-1).reshape(-1, len(self.extra_dimensions))
+        points = np.empty((len(self.points_xy) * len(extra), self.num_total_dimensions), dtype=np.float64)
+        points[:, :self.num_spatial_dimensions] = np.repeat(np.asarray(self.points_xy, dtype=np.float64), len(extra), axis=0)
+        points[:, self.num_spatial_dimensions:] = np.tile(extra, (len(self.points_xy), 1))
+        self.__all_multi_dim_points_arr_cpu = points
+        return self.__all_multi_dim_points_arr_cpu
 
     def neighbour_columns(self, winners, num_neighbors: int = None) -> np.ndarray:
         """Neighbourhood of each winning grid point, computed on demand for these points only.
