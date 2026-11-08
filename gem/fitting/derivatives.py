@@ -20,6 +20,7 @@ import cupy as cp
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
+from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 
 
 def take_columns(batches, cols):
@@ -58,6 +59,10 @@ class _OnDemand:
         """[s'] or [ds'/dtheta_k] at the signal columns ``cols``, each (T, len(cols)) on the default GPU."""
         cols = np.asarray(cols)
         segment = np.searchsorted(self.starts, cols, side="right") - 1
+        # The synthesis sizes its chunks from the free memory, which counts the pool's free blocks; inside a batch those
+        # are fragments of matrices just released (staged search: the Gaussian score matrix), so a chunk sized from
+        # them fails to allocate (coimbra24, 2026-11-08: 8.4 GB chunk, two OOM retries). Hand them back first.
+        gpu_utils.release_pool_on_all_devices()
         out = None
         for k in np.unique(segment):
             sel = np.flatnonzero(segment == k)
