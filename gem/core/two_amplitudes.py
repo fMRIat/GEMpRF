@@ -9,7 +9,8 @@ nuisance-projected, unit-norm signals s'_1, s'_2:
     b_1 = (p_1 - r p_2) / (1 - r^2),   b_2 = (p_2 - r p_1) / (1 - r^2)
 
 Sign rule: the first amplitude is positive (as only positive fits win GEM's Gaussian argmax) and the second has
-the sign ``second_sign`` allows (-1: b_2 <= 0, e.g. a suppressive DoG surround; +1: b_2 >= 0). Where the
+the sign ``second_sign`` allows (-1: b_2 <= 0, e.g. a suppressive DoG surround, or DN's baseline term with the
+regressor C u_n / (1 + C u_n), gem.model.prf_dn_model; +1: b_2 >= 0). Where the
 unconstrained fit breaks the rule, the score is the first regressor alone, p_1 (GEM's one-amplitude score);
 otherwise e = sqrt(E), in the same units as p_1 and continuous across the boundary.
 """

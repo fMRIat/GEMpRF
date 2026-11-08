@@ -235,11 +235,14 @@ class SignalSynthesizer:
 
         # # total_signals = len(prf_space.multi_dim_points_cpu)             
         total_signals = len(prf_multi_dim_points_cpu)             
-        # A model that is nonlinear before the HRF (CSS: (G . S)^n) cannot use the HRF-convolved stimulus. Its chunks
-        # sum the pRF over the stimulus itself (u = G . S, and dG . S for a derivative), map that through the model's
-        # nonlinearity and only then convolve with the HRF: two curve sets and ~4 timecourses per signal.
+        # A model that is nonlinear before the HRF (CSS: (G . S)^n; DN) cannot use the HRF-convolved stimulus. Its
+        # chunks sum each of its Gaussians over the stimulus itself (u = G . S, and dG . S for a derivative), map them
+        # through the model's nonlinearity (neural_response) and only then convolve with the HRF: two curve sets and
+        # ~4 timecourses per Gaussian and signal.
         nonlinear = getattr(prf_model, "nonlinear_before_hrf", False)
-        per_signal_and_model_curve_required_mem_gb = ((single_timecourse_length * (4 if nonlinear else 1) + model_curve_length * (2 if nonlinear else 1)) * 8) / (1024 ** 3) # 8 bytes per float64
+        num_gaussians = getattr(prf_model, "num_kernel_sets", 1) if nonlinear else 1
+        per_signal_and_model_curve_required_mem_gb = ((single_timecourse_length * (4 * num_gaussians if nonlinear else 1) + model_curve_length * (2 if nonlinear else 1)) * 8) / (1024 ** 3) # 8 bytes per float64
+        pixel_area = stimulus.pixel_area if nonlinear else None
         
         # derivative_wrt: None -> the model curves, k -> the derivative w.r.t. the model's k-th parameter
         if derivative_wrt is None or nonlinear:
@@ -292,7 +295,7 @@ class SignalSynthesizer:
                         full_range_signals_in_chunk_indices = (gpu_idx * per_gpu_assigned_batch_size) + signals_in_chunk_indices
 
                     chunk_points_cpu = multi_dim_points_cpu[full_range_signals_in_chunk_indices]
-                    summed = lambda kernel: SignalSynthesizer.compute_signals_on_gpu(  # noqa: E731
+                    summed = lambda kernel, points: SignalSynthesizer.compute_signals_on_gpu(  # noqa: E731
                         model_type=prf_model.model_type,
                         stimulus_data_selected_gpu=stimulus_data,
                         stimulus_x_range=stimulus_x_range,
@@ -300,16 +303,21 @@ class SignalSynthesizer:
                         stimulus_height=stim_height,
                         stimulus_width=stim_width,
                         cuda_kernel=kernel,
-                        multi_dim_points_gpu=cp.asarray(prf_model.kernel_points(chunk_points_cpu)),
+                        multi_dim_points_gpu=cp.asarray(points),
                         num_dimension=prf_model.kernel_num_dimensions)
                     if not nonlinear:
-                        chunk_signal_rowmajor_batch_gpu = summed(cuda_kernel)
+                        chunk_signal_rowmajor_batch_gpu = summed(cuda_kernel, prf_model.kernel_points(chunk_points_cpu))
                     else:
-                        du = None if derivative_wrt is None else \
-                            summed(prf_model.derivatives_kernels_list[prf_model.du_kernel[int(derivative_wrt)]])
-                        neural = prf_model.neural_response(summed(cuda_kernel), du, cp.asarray(chunk_points_cpu), derivative_wrt)
+                        # each Gaussian's drive u and, for a derivative, the Gaussian derivative its chain rule needs
+                        # (du_kernel: per Gaussian and parameter, x / y / sigma or None)
+                        sets = prf_model.kernel_point_sets(chunk_points_cpu)
+                        us = [summed(cuda_kernel, points) for points in sets]
+                        dus = None if derivative_wrt is None else [
+                            None if kernel_idx is None else summed(prf_model.derivatives_kernels_list[kernel_idx], points)
+                            for points, kernel_idx in zip(sets, (k[int(derivative_wrt)] for k in prf_model.du_kernel))]
+                        neural = prf_model.neural_response(us, dus, cp.asarray(chunk_points_cpu), derivative_wrt, pixel_area)
                         chunk_signal_rowmajor_batch_gpu = SignalSynthesizer.hrf_convolve(neural, stimulus.hrf_curve)
-                        del du, neural
+                        del us, dus, neural
                     
                     # the signal is complete at this point: downsample the finished timecourses
                     if downsampled_frame_indices is not None:

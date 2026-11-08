@@ -36,7 +36,7 @@ class RefineFit:
         """Solve the local quadratic for every y-signal.
 
         ``refine_input_vecs`` is (num_Y_signals, max_neighbours, num_params + 1): the score and its
-        gradient, gathered at ``neighbour_columns`` by GridFit. Runs on the side ``refine_input_vecs``
+        gradient, gathered at ``neighbour_columns`` by GridFit; (..., 1) for a model without derivatives. Runs on the side ``refine_input_vecs``
         lives on (NumPy or CuPy) and returns (num_Y_signals, num_params) refined parameters there.
         """
         on_gpu = isinstance(refine_input_vecs, cp.ndarray)
@@ -48,6 +48,6 @@ class RefineFit:
         points = points_all[xp.where(mask, columns, 0)]                           # (V, n, d)
         centre = points_all[xp.asarray(cls._as_host_indices(best_fit_proj))]      # (V, d)
 
-        out = quadratic_refine.solve(points, refine_input_vecs[..., 0], refine_input_vecs[..., 1:],
-                                     mask=mask, center=centre, xp=xp)
+        gradients = refine_input_vecs[..., 1:] if refine_input_vecs.shape[-1] > 1 else None    # None: values only
+        out = quadratic_refine.solve(points, refine_input_vecs[..., 0], gradients, mask=mask, center=centre, xp=xp)
         return out["theta"]

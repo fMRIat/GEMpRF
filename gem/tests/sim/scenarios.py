@@ -70,6 +70,15 @@ def default_grid(model, radius=13.5, n_xy=51):
         # GEM's CSS grid is in Kay's coordinates (gem.model.prf_css_model): sizes covering the measured 0.8-3 deg
         return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "size": np.linspace(0.2, 3.0, 8),
                          "log_n": np.log(np.geomspace(0.05, 1.0, 8))}, valid=disc(radius), to_params=ref.css_from_size_log_n)
+    if model == "dn":
+        # GEM's DN grid (gem.model.prf_dn_model): log normalization gain; the normalization sigmas reach the measured
+        # 5-25 deg (DN_* below)
+        xy = np.linspace(-radius, radius, n_xy)
+        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "sigma_activation": np.linspace(0.5, 5.0, 8),
+                         "sigma_normalization": np.geomspace(2.0, 32.0, 9),
+                         "log_normalization_gain": np.log(np.geomspace(5.0, 2000.0, 7))},
+                        valid=lambda P: disc(radius)(P) & (P[:, 3] > P[:, 2]),
+                        to_params=lambda K: np.c_[K[:, :4], np.exp(K[:, 4])])
     if model == "gaussian_1d":
         # GEM's 1-D grid: num_horizontal_prfs positions over +-radius, |mu| < radius; the 2-D sigmas
         return GridSpec({"mu": np.linspace(-radius, radius, n_xy), "sigma": np.linspace(0.5, 5.0, 8)},
@@ -139,6 +148,13 @@ def hard_cases(model, stim_radius=10.0):
             "below_grid_exponent": (np.array([[2.0, 1.0, 0.25, 0.03]]), [[1.0]]),
             "aperture_edge": (np.array([[r * 0.85, 0.0, 0.5, 0.2], [0.0, -r * 0.9, 0.5, 0.2]]), [[1.0]]),
         }
+    if model == "dn":
+        a = [[DN_AMPLITUDE, DN_AMPLITUDE * DOG_SURROUND_AMPLITUDE[1] / 20.0]]          # surround ratio 0.08 at C = 20
+        return {
+            "weak_normalization": (np.array([[2.0, 1.0, 1.5, 9.0, 0.5]]), a),             # C u_n << 1: a DoG
+            "strong_normalization": (np.array([[2.0, 1.0, 1.5, 9.0, 1500.0]]), a),        # C u_n ~ 100
+            "aperture_edge": (np.array([[r * 0.85, 0.0, 1.0, 7.0, 50.0], [0.0, -r * 0.9, 1.5, 9.0, 50.0]]), a),
+        }
     if model == "dog":
         a = [[1.0, DOG_SURROUND_AMPLITUDE[1]]]                                      # strongest measured surround
         return {
@@ -172,8 +188,36 @@ CSS_EXPONENT = (0.05, 0.4)
 CSS_SIGMA_SIZE = (0.8, 3.0)
 
 
-def plausible(model):
-    """Predicate restricting truths to measured pRFs (None: no restriction)."""
+# DN pRFs from the measured DoG and CSS values above through prfmodel's init_div_norm_from_dog_css (Aqil, Knapen &
+# Dumoulin's DN, popylar-org/prfmodel): sigma_activation = DoG centre, sigma_normalization = DoG surround, a = c = 1,
+# d = c * peak normalization drive * n / (1 - n), b = DoG surround amplitude ratio * d. In GEM's parameters
+# (gem.model.prf_dn_model): C * peak u_n = (1 - n) / n for the CSS exponents, and amplitudes (A, B) = (C, ratio).
+DN_COMPRESSION = tuple(sorted((1.0 - n) / n for n in CSS_EXPONENT))      # (1.5, 19): C times the peak drive
+# The DN's drives are volume fractions (<= 1), so at amplitude 1 its noise-free signal has an SD of only 0.01-0.04. On
+# the simulation baseline of 1000 stored as float32 (rounding step ~6e-5) that is a CNR of ~700-2000, and noise-free
+# DN data missed R^2 = 1 by up to 1.6e-6 at the true parameters (GPU run 2026-11-07, reproduced with the reference and
+# least squares). The amplitude is linear and profiled out, so it is scaled to give an SD of ~1-4 instead.
+DN_AMPLITUDE = 100.0
+
+
+def peak_normalization_drive(P, stim):
+    """(n,) peak over time of the normalization Gaussian's volume drive (reference), for DN parameters P."""
+    keys, inverse = np.unique(P[:, [0, 1, 3]], axis=0, return_inverse=True)
+    return np.concatenate([ref.volume_drive(keys[i:i + 2000], stim).max(1) for i in range(0, len(keys), 2000)])[inverse.ravel()]
+
+
+def plausible(model, stim=None):
+    """Predicate restricting truths to measured pRFs (None: no restriction); DN needs the stimulus (its drive)."""
+    if model == "dn":
+        (c0, c1), (r0, r1), (k0, k1) = DOG_CENTER_SIGMA, DOG_SIGMA_RATIO, DN_COMPRESSION
+
+        def ok(P):
+            out = (P[:, 2] >= c0) & (P[:, 2] <= c1) & (P[:, 3] >= r0 * P[:, 2]) & (P[:, 3] <= r1 * P[:, 2])
+            if out.any():
+                kappa = P[out, 4] * peak_normalization_drive(P[out], stim)
+                out[out] = (kappa >= k0) & (kappa <= k1)
+            return out
+        return ok
     if model == "css":
         (n0, n1), (z0, z1) = CSS_EXPONENT, CSS_SIGMA_SIZE
         return lambda P: (P[:, 3] >= n0) & (P[:, 3] <= n1) & (P[:, 2] >= z0 * np.sqrt(P[:, 3])) & (P[:, 2] <= z1 * np.sqrt(P[:, 3]))
@@ -184,10 +228,13 @@ def plausible(model):
 
 
 def amplitudes(model, params, rng):
-    """(n, k) truth amplitudes: 1 for a Gaussian; for the DoG centre 1 and a measured surround amplitude."""
+    """(n, k) truth amplitudes: 1 for a Gaussian; for the DoG centre 1 and a measured surround amplitude; for the DN
+    activation 1 and baseline ratio / C (DN_* above)."""
     params = np.atleast_2d(params)
     if model == "dog":
         return np.c_[np.ones(len(params)), rng.uniform(*DOG_SURROUND_AMPLITUDE, len(params))]
+    if model == "dn":                                   # (A, B) = (C, ratio), scaled to A = DN_AMPLITUDE
+        return DN_AMPLITUDE * np.c_[np.ones(len(params)), rng.uniform(*DOG_SURROUND_AMPLITUDE, len(params)) / params[:, 4]]
     return np.ones((len(params), 1))
 
 

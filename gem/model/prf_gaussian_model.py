@@ -11,6 +11,8 @@ Created on Tue Feb 20 11:14:51 2024
 """
 
 
+import sys
+
 import numpy as np
 import cupy as cp
 from typing import List
@@ -20,9 +22,30 @@ from gem.model.selected_prf_model import SelectedPRFModel
 from gem.model.prf_stimulus import Stimulus
 from gem.space.PRFSpace import PRFSpace
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
+from gem.utils.gem_h5_file_handler import H5FileManager
+from gem.utils.logger import Logger
 
-  
+
+def default_sigmas(cfg):
+    """default_sigmas of the config: num_sigmas values, linearly spaced from min_sigma to max_sigma."""
+    d = cfg.default_sigmas
+    return np.linspace(float(d['min_sigma']), float(d['max_sigma']), int(d['num_sigmas']))
+
+
 class PRFGaussianModel(PRFModel):
+    config_name = "2d_gaussian"
+
+    def grid_axes(self, cfg):
+        """Sigmas from the optional analysis-params file, else default_sigmas (linspace)."""
+        if cfg.optional_analysis_params['enable'] and cfg.optional_analysis_params['sigmas']['use_from_file']:
+            sigmas = H5FileManager.get_key_value(filepath=cfg.optional_analysis_params['filepath'], key=cfg.optional_analysis_params['sigmas']['key'])
+            if sigmas is None:
+                Logger.print_red_message(f"Could not load sigma range from file: {cfg.optional_analysis_params['filepath']} with key: {cfg.optional_analysis_params['sigmas']['key']}", print_file_name=False)
+                sys.exit(1)
+        else:
+            sigmas = default_sigmas(cfg)
+        return PRFSpace.make_extra_dimensions(sigmas)
+
     def __init__(self, visual_field_radius) -> None:
         super().__init__()
         self.__model_type = SelectedPRFModel.GAUSSIAN

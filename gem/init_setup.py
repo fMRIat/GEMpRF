@@ -21,12 +21,8 @@ import datetime
 import numpy as np
 
 # gem imports
-from gem.model.prf_gaussian_model import PRFGaussianModel
-from gem.model.prf_gaussian_1d_model import PRFGaussian1DModel
-from gem.model.prf_DoG_model import PRFDoGModel
-from gem.model.prf_css_model import PRFCSSModel
+from gem.model import registry
 from gem.space.PRFSpace import PRFSpace
-from gem.model.selected_prf_model import SelectedPRFModel
 from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 from gem.utils.gem_write_to_file import GemWriteToFile
@@ -147,35 +143,12 @@ def run_selected_program(selected_program, config_filepath):
             archived_config.write(config_contents)
         cfg.result_dir = result_dir
 
-    # selected pRF model
-    selected_prf_model = GEMpRFAnalysis.get_selected_prf_model(cfg)
-
-    # ...prf spatial points
+    # selected pRF model, its grid centres (unless given in the optional-params file) and its grid
+    model_class = registry.model_class(cfg)
     if spatial_points_xy is None:
-        if selected_prf_model == SelectedPRFModel.GAUSSIAN_1D:
-            # positions on the 1-D stimulus axis: num_horizontal_prfs values over +-visual_field_radius
-            radius = float(cfg.default_spatial_grid["visual_field_radius"])
-            spatial_points_xy = np.linspace(-radius, radius, int(cfg.default_spatial_grid["num_horizontal_prfs"]))[:, None]
-        elif selected_program == SelectedProgram.GEMAnalysis:
-            spatial_points_yx = GEMpRFAnalysis.get_prf_spatial_points(cfg) # this will return the spatial points in (row/y, col/x) format
-            # convert spatial points from (row, col) to (col, row)
-            spatial_points_xy = spatial_points_yx[:, [1, 0]]
-
-    if selected_prf_model == SelectedPRFModel.GAUSSIAN:
-        prf_model = PRFGaussianModel(visual_field_radius= np.max(spatial_points_xy))
-    elif selected_prf_model == SelectedPRFModel.GAUSSIAN_1D:
-        prf_model = PRFGaussian1DModel(visual_field_radius=np.max(np.abs(spatial_points_xy)))
-    elif selected_prf_model == SelectedPRFModel.DoG:
-        prf_model = PRFDoGModel(visual_field_radius=np.max(spatial_points_xy))
-    elif selected_prf_model == SelectedPRFModel.CSS:
-        prf_model = PRFCSSModel(visual_field_radius=np.max(spatial_points_xy),
-                                fixed_exponent=cfg.default_exponents.get("fixed_exponent"))
-
-    # additional dimensions
-    if selected_program == SelectedProgram.GEMAnalysis:
-        additional_dimensions = GEMpRFAnalysis.get_additional_dimensions(cfg, selected_prf_model)
-        
-    prf_space = PRFSpace(spatial_points_xy, additional_dimensions=additional_dimensions)
+        spatial_points_xy = model_class.spatial_points(cfg)
+    prf_model = model_class.from_config(cfg, spatial_points_xy)
+    prf_space = PRFSpace(spatial_points_xy, additional_dimensions=prf_model.grid_axes(cfg))
 
     # build the full multi-dimensional grid (x, y, sigma)
     _t0 = datetime.datetime.now()

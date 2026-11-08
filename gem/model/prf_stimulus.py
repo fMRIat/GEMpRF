@@ -154,6 +154,12 @@ class Stimulus:
             self.__flattened_columnmajor_stimulus_data_cpu = np.reshape(stimulus_flat_data_cpu, (stim_height * stim_width, stim_frames), order='C') # each row contains a flat stimulus frame            
             
     @property
+    def pixel_area(self):
+        """Area of one stimulus pixel in deg^2 (deg for a 1-D stimulus)."""
+        dx = abs(self.x_range_cpu[1] - self.x_range_cpu[0])
+        return float(dx * abs(self.y_range_cpu[1] - self.y_range_cpu[0])) if len(self.y_range_cpu) > 1 else float(dx)
+
+    @property
     def neural_data_cpu(self):
         """The stimulus before the HRF, (pixels, frames) float64 in the layout of stimulus_data_cpu: what a model
         that is nonlinear before the HRF (CSS) sums its pRF over."""

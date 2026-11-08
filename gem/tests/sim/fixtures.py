@@ -37,7 +37,7 @@ STIM_3N2 = os.path.join(REPO_GEM_DIR, "tests", "testdata", "simulated", "3n2", "
 CONFIG_TEMPLATE = os.path.join(REPO_GEM_DIR, "configs", "analysis_configs", "analysis_config.xml")
 
 #: reference model name -> GEM <pRF_model><model> value, for models GEM can fit today
-GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog", "css": "css"}
+GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog", "css": "css", "dn": "dn"}
 
 #: (set, CNR, noise) combinations per suite; n vertices per set
 SUITES = {
@@ -68,14 +68,14 @@ def load_stimulus(kind, hires):
     return stim
 
 
-def truth_sets(model, suite, grid, rng, stim_radius):
+def truth_sets(model, suite, grid, rng, stim_radius, stim=None):
     from .evaluate import interior_mask
 
     sets = {}
     # centres inside the stimulus; half the truths with the whole pRF inside (interior, well identified),
     # half reaching over the aperture edge (position/size trade-off) -- scored separately by evaluate
     # DoG: only measured centre/surround configurations (scenarios.plausible)
-    centre, plausible = sc.inside(model, stim_radius * 0.95), sc.plausible(model) or (lambda P: True)
+    centre, plausible = sc.inside(model, stim_radius * 0.95), sc.plausible(model, stim) or (lambda P: True)
     inside = lambda P: centre(P) & plausible(P)                                  # noqa: E731
     interior = lambda P: inside(P) & interior_mask(model, P, stim_radius)        # noqa: E731
     edge = lambda P: inside(P) & ~interior_mask(model, P, stim_radius)           # noqa: E731
@@ -102,7 +102,7 @@ def write_nifti(path, data, tr):
 
 
 def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
-                 min_coverage=None):
+                 min_coverage=None, derivatives=None):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
@@ -111,6 +111,8 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     root.find(".//refine_fitting").set("enable", "True" if refine else "False")
     if trust_region is not None:
         root.find(".//refine_fitting").set("trust_region_steps", f"{trust_region:g}")
+    if derivatives is not None:
+        root.find(".//refine_fitting").set("derivatives", derivatives)
     root.find(".//input_datasrc/BIDS").set("enable", "False")
 
     rows, cols = stim.frames.shape[:2]
@@ -169,8 +171,8 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     sg.set("num_vertical_prfs", str(len(axes.get("mu_y", [0]))))
     if min_coverage is not None:
         sg.set("min_coverage", f"{min_coverage:g}")
-    if "sigma_surround" in axes:                                   # DoG: a log-spaced surround axis of its own
-        sur = axes["sigma_surround"]
+    if "sigma_surround" in axes or "sigma_normalization" in axes:  # DoG / DN: a log-spaced axis of its own
+        sur = axes["sigma_surround"] if "sigma_surround" in axes else axes["sigma_normalization"]
         node = ss.find("default_surround_sigmas")
         if node is None:
             node = ET.SubElement(ss, "default_surround_sigmas")
@@ -185,7 +187,15 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
         node.set("num_exponents", str(len(ex)))
         node.set("min_exponent", f"{ex.min():g}")
         node.set("max_exponent", f"{ex.max():g}")
-    sig = next(axes[k] for k in ("sigma", "sigma_center", "size") if k in axes)     # CSS: sizes sigma / sqrt(n)
+    if "log_normalization_gain" in axes:                           # DN: log-spaced normalization gains
+        gains = np.exp(axes["log_normalization_gain"])
+        node = ss.find("default_normalization_gains")
+        if node is None:
+            node = ET.SubElement(ss, "default_normalization_gains")
+        node.set("num_gains", str(len(gains)))
+        node.set("min_gain", f"{gains.min():g}")
+        node.set("max_gain", f"{gains.max():g}")
+    sig = next(axes[k] for k in ("sigma", "sigma_center", "size", "sigma_activation") if k in axes)  # CSS: sizes
     sd = ss.find("default_sigmas")
     sd.set("num_sigmas", str(len(sig)))
     sd.set("min_sigma", f"{sig.min():g}")
@@ -212,6 +222,8 @@ def main(argv=None):
                     help="refine trust region in grid steps (0 = off, i.e. pre-change GEM); default: config template")
     ap.add_argument("--min-coverage", type=float, default=None,
                     help="grid cut: drop points whose pRF lies less than this on the stimulus (0 = off); default: template")
+    ap.add_argument("--derivatives", default=None, choices=["precomputed", "on_demand"],
+                    help="derivative signals for the fine fit; default: config template (precomputed)")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
     args = ap.parse_args(argv)
 
@@ -227,7 +239,7 @@ def main(argv=None):
     write_nifti(os.path.join(out_dir, STIMULUS_FILENAME), stim.frames[:, :, None, :], stim.TR)
     scan_tr = stim.TR * (args.hires if args.hires and args.hires > 1 else 1)
 
-    sets = truth_sets(args.model, args.suite, grid, rng, stim.radius)
+    sets = truth_sets(args.model, args.suite, grid, rng, stim.radius, stim)
     if args.only:
         sets = {k: v for k, v in sets.items() if k in args.only.split(",")}
     bold_paths, datasets = [], []
@@ -250,7 +262,7 @@ def main(argv=None):
     if args.model in GEM_MODEL_NAMES:
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
-                           trust_region=args.trust_region, min_coverage=args.min_coverage)
+                           trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

@@ -14,10 +14,21 @@ from gem.model.selected_prf_model import SelectedPRFModel
 
 
 class PRFGaussian1DModel(PRFGaussianModel):
+    config_name = "1d_gaussian"
     num_spatial_dimensions = 1
     size_columns = (1,)
     fallback_axis_bits = ("x_too_far", "sigma_too_far")
     output_columns = ("Centerx0", "sigmaMajor")
+
+    @classmethod
+    def spatial_points(cls, cfg):
+        """Positions on the 1-D stimulus axis: num_horizontal_prfs values over +-visual_field_radius."""
+        radius = float(cfg.default_spatial_grid["visual_field_radius"])
+        return np.linspace(-radius, radius, int(cfg.default_spatial_grid["num_horizontal_prfs"]))[:, None]
+
+    @classmethod
+    def from_config(cls, cfg, spatial_points_xy):
+        return cls(visual_field_radius=np.max(np.abs(spatial_points_xy)))
 
     def __init__(self, visual_field_radius) -> None:
         super().__init__(visual_field_radius)

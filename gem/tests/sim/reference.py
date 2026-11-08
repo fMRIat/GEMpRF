@@ -19,8 +19,11 @@ test_sim_recovery_gaussian.test_gem_signals_match_the_independent_reference):
 Models (parameter names follow prfmodel): ``gaussian_2d`` (mu_x, mu_y, sigma) and ``gaussian_1d``
 (mu, sigma; a Gaussian along x on a one-row stimulus), each with a linear ``amplitude``, and ``dog``
 (mu_x, mu_y, sigma_center, sigma_surround): amplitude_center * centre - amplitude_surround * surround, both peak-1
-Gaussians, so a positive amplitude_surround is a suppressive surround, and ``css`` (mu_x, mu_y, sigma, n; Kay et
-al. 2013): amplitude * HRF * (G . S)^n, the exponent applied to the summed stimulus before the HRF.
+Gaussians, so a positive amplitude_surround is a suppressive surround, ``css`` (mu_x, mu_y, sigma, n; Kay et
+al. 2013): amplitude * HRF * (G . S)^n, the exponent applied to the summed stimulus before the HRF, and ``dn``
+(mu_x, mu_y, sigma_activation, sigma_normalization, normalization_gain; Aqil, Knapen & Dumoulin 2021, prfmodel's
+DivNorm divided by its d): amplitude * u_a / (1 + C u_n) - baseline * C u_n / (1 + C u_n) before the HRF, with u
+the fraction of each Gaussian's volume on the stimulus, sum(G . S) * pixel area / (2 pi sigma^2).
 """
 from dataclasses import dataclass, field
 
@@ -30,7 +33,8 @@ from scipy import special
 MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
           "gaussian_1d": (("mu", "sigma"), ("amplitude",)),
           "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround")),
-          "css": (("mu_x", "mu_y", "sigma", "n"), ("amplitude",))}
+          "css": (("mu_x", "mu_y", "sigma", "n"), ("amplitude",)),
+          "dn": (("mu_x", "mu_y", "sigma_activation", "sigma_normalization", "normalization_gain"), ("amplitude", "baseline"))}
 
 
 def parameter_names(model):
@@ -187,6 +191,28 @@ def as_2d_params(model, params):
     raise KeyError(model)
 
 
+def pixel_area(stim: RefStimulus):
+    """Area of one stimulus pixel (deg^2)."""
+    rows, cols = stim.frames.shape[:2]
+    return (2 * stim.radius / (cols - 1)) * (2 * stim.radius / (rows - 1))
+
+
+def volume_drive(params, stim: RefStimulus):
+    """(n, T_hi) fraction of each Gaussian's volume on the stimulus, for (n, 3) mu_x, mu_y, sigma."""
+    params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    x, y = stim.pixel_coordinates()
+    u = neural_drive(gaussian_weights(x, y, params[:, 0], params[:, 1], params[:, 2]), stim)
+    return u * (pixel_area(stim) / (2 * np.pi * params[:, 2] ** 2))[:, None]
+
+
+def dn_regressors(params, stim: RefStimulus):
+    """The DN's two unit-amplitude BOLD regressors (n, T): u_a / (1 + C u_n) and C u_n / (1 + C u_n)."""
+    params = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    u_a, u_n = volume_drive(params[:, [0, 1, 2]], stim), volume_drive(params[:, [0, 1, 3]], stim)
+    Cu = params[:, 4:5] * u_n
+    return tuple(sample_frames(convolve_causal(r, hrf_curve(stim)), stim) for r in (u_a / (1 + Cu), Cu / (1 + Cu)))
+
+
 def predict(model, params, amplitudes, stim: RefStimulus):
     """(n, T) prediction (no baseline, no nuisance)."""
     amplitudes = np.atleast_2d(np.asarray(amplitudes, dtype=np.float64))
@@ -197,6 +223,9 @@ def predict(model, params, amplitudes, stim: RefStimulus):
     if model == "css":
         params = np.atleast_2d(np.asarray(params, dtype=np.float64))
         return amplitudes[:, :1] * bold_signals(params[:, :3], stim, exponent=params[:, 3])
+    if model == "dn":
+        r_a, r_n = dn_regressors(params, stim)
+        return amplitudes[:, :1] * r_a - amplitudes[:, 1:2] * r_n
     return amplitudes[:, :1] * bold_signals(as_2d_params(model, params), stim)
 
 

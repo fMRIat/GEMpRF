@@ -91,3 +91,18 @@ def test_centring_improves_conditioning():
         offsets = np.array(list(product((-1, 0, 1), repeat=d))) * 0.5
         absolute = offsets + np.arange(1, d + 1) * 4.0
         assert np.linalg.cond(qr.design_rows(offsets[None])[0]) < np.linalg.cond(qr.design_rows(absolute[None])[0]) / 100
+
+
+def test_values_only_recovers_an_exact_quadratic_and_ignores_masked_points():
+    """gradients=None (a model without derivatives): the 3^d values alone determine the quadratic."""
+    rng = np.random.default_rng(3)
+    for d in range(2, 6):
+        A, b, c = _random_quadratic(rng, d)
+        points, winners = _cube_neighbourhoods(rng, d, 6, rng.uniform(0.2, 2.0, d), rng.uniform(-5, 5, d))
+        e, _ = _eval(A, b, c, points)
+        mask = np.ones(e.shape, dtype=bool)
+        mask[:, 0] = False
+        e[:, 0] = np.nan
+        for center, method in ((winners, "normal"), (None, "pinv")):
+            out = qr.solve(points, e, None, mask, center=center, method=method)
+            assert np.allclose(out["theta"], np.linalg.solve(2 * A, -b), rtol=1e-6, atol=1e-6), (d, method)

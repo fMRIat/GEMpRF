@@ -16,3 +16,4 @@ class SelectedPRFModel(Enum):
     CSS = 2
     NoneType = 3
     GAUSSIAN_1D = 4
+    DN = 5

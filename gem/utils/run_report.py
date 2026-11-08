@@ -102,7 +102,7 @@ class RunReport:
 
     def add_grid_fallback(self, input_desc, stats):
         # stats: dict with keys total, on_grid, worse_error, x_too_far, y_too_far,
-        #        sigma_too_far, nan_refined, zero_signal
+        #        sigma_too_far, exponent_too_far, gain_too_far, nan_refined, zero_signal
         self.grid_fallbacks.append((input_desc, dict(stats)))
 
     # ------------------------------------------------------------------ render
@@ -179,6 +179,9 @@ class RunReport:
                 lines.append(f"        x too far               : {s.get('x_too_far', 0)}")
                 lines.append(f"        y too far               : {s.get('y_too_far', 0)}")
                 lines.append(f"        sigma too far           : {s.get('sigma_too_far', 0)}")
+                for key, label in (("exponent_too_far", "exponent too far"), ("gain_too_far", "normalization gain too far")):
+                    if s.get(key):                                    # CSS / DN only
+                        lines.append(f"        {label:24s}: {s[key]}")
                 lines.append(f"        nan refined params     : {s.get('nan_refined', 0)}")
                 lines.append(f"      zero model signal (R2=-2): {s.get('zero_signal', 0)}")
                 lines.append("")

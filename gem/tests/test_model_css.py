@@ -29,8 +29,8 @@ def _gem_signal(theta, stim, derivative_wrt=None, model=None):
     dx, dy = x - mx, y - my
     w = np.exp(-(dx ** 2 + dy ** 2) / (2 * s ** 2))
     dw = [w * dx / s ** 2, w * dy / s ** 2, w * (dx ** 2 + dy ** 2) / s ** 3]          # gaussian_kernel.cu
-    du = None if derivative_wrt is None else (dw[PRFCSSModel.du_kernel[derivative_wrt]] @ S)[None]
-    neural = model.neural_response((w @ S)[None], du, theta[None], derivative_wrt)
+    du = None if derivative_wrt is None else [(dw[PRFCSSModel.du_kernel[0][derivative_wrt]] @ S)[None]]
+    neural = model.neural_response([(w @ S)[None]], du, theta[None], derivative_wrt)
     return SignalSynthesizer.hrf_convolve(neural, ref.hrf_curve(stim))[0]
 
 
@@ -61,7 +61,7 @@ def test_blank_frames_give_zero_response_and_derivatives():
     u = np.array([[0.0, 2.0, 0.0, 0.5]])
     params = np.array([[0.0, 0.0, 1.0, np.log(0.3)]])
     for k in (None, 0, 3):
-        out = _model().neural_response(u, np.ones_like(u), params, k)
+        out = _model().neural_response([u], [np.ones_like(u)], params, k)
         assert np.all(np.isfinite(out)) and out[0, 0] == 0 and out[0, 2] == 0
 
 

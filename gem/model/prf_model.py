@@ -25,7 +25,21 @@ class PRFModel(metaclass=abc.ABCMeta):
 
     Besides the abstract interface below, a model tells the generic fitting machinery how to treat its
     parameter columns. The defaults describe the 2-D Gaussian (x, y, sigma); other models override them.
+    A new model is one subclass plus one line in gem.model.registry: it declares its config name, its grid
+    (spatial_points, grid_axes), how many linear amplitudes the fit solves, and which signals it is computed
+    from (signal_models); the fit pipeline (GEMpRFAnalysis.get_pRF_estimations) is the same for every model.
     """
+
+    #: the model's name in the config (pRF_model_details/model); gem.model.registry maps it to the class
+    config_name = None
+    #: linear amplitudes solved per vertex: 1 (score y . s') or 2 (gem.core.two_amplitudes with ``second_sign``)
+    linear_amplitudes = 1
+    #: sign the second amplitude must have (two-amplitude models; -1: subtracted, as a DoG surround)
+    second_sign = None
+    #: results field for the second / first amplitude ratio (two-amplitude models)
+    amplitude_ratio_output = None
+    #: False for a model without derived derivatives: no derivative signals, the fine fit uses the score values alone
+    has_derivatives = True
 
     #: dimensions of the pRF centre (2: x, y; 1: a position on a 1-D stimulus axis)
     num_spatial_dimensions = 2
@@ -39,9 +53,36 @@ class PRFModel(metaclass=abc.ABCMeta):
     unbounded_columns = None
     #: parameters per point the CUDA kernels read (x, y, sigma)
     kernel_num_dimensions = 3
-    #: True for a model that is nonlinear before the HRF (CSS): its signals are built from the stimulus before the
-    #: HRF through ``neural_response`` (SignalSynthesizer.compute_signals_batches)
+    #: True for a model that is nonlinear before the HRF (CSS, DN): its signals are built from the stimulus before
+    #: the HRF through ``neural_response(us, dus, params, derivative_wrt, pixel_area)`` (us: the drive u = G . S of
+    #: each of its Gaussians, kernel_point_sets; dus: their derivatives as du_kernel says, or None), see
+    #: SignalSynthesizer.compute_signals_batches
     nonlinear_before_hrf = False
+    #: Gaussians per point of a model that is nonlinear before the HRF (kernel_point_sets)
+    num_kernel_sets = 1
+
+    @classmethod
+    def spatial_points(cls, cfg):
+        """(N, 2) grid centres (x, y): default_spatial_grid's num_horizontal x num_vertical square."""
+        radius = float(cfg.default_spatial_grid["visual_field_radius"])
+        xx = np.linspace(-radius, radius, int(cfg.default_spatial_grid["num_horizontal_prfs"]))
+        yy = np.linspace(-radius, radius, int(cfg.default_spatial_grid["num_vertical_prfs"]))
+        x_mesh, y_mesh = np.meshgrid(xx, yy)
+        return np.column_stack((x_mesh.ravel(), y_mesh.ravel()))
+
+    @classmethod
+    def from_config(cls, cfg, spatial_points_xy):
+        """The model for this config and grid centres."""
+        return cls(visual_field_radius=np.max(spatial_points_xy))
+
+    def grid_axes(self, cfg):
+        """The grid's dimensions beyond the position, as PRFSpace.make_extra_dimensions."""
+        raise NotImplementedError
+
+    def signal_models(self, prf_space):
+        """[(model, space)] whose signals the fit is computed from: by default the model on its own grid. A DoG is
+        computed from a Gaussian basis; a model with two amplitudes may list one signal model per amplitude."""
+        return [(self, prf_space)]
 
     def infeasible(self, params):
         """(N,) bool: refined parameters outside the model's definition; the fine fit reverts those to the grid."""
@@ -50,6 +91,10 @@ class PRFModel(metaclass=abc.ABCMeta):
     def kernel_points(self, points):
         """Grid/refined points (N, num_dimensions) as the CUDA kernels read them (N, kernel_num_dimensions)."""
         return points
+
+    def kernel_point_sets(self, points):
+        """The Gaussians (N, kernel_num_dimensions) of each point, for a model that is nonlinear before the HRF."""
+        return [self.kernel_points(points)]
 
     def to_output_xy_sigma(self, params):
         """(N, num_dimensions) parameters as the results files' (Centerx0, Centery0, sigmaMajor) columns."""

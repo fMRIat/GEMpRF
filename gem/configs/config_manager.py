@@ -125,6 +125,7 @@ class ConfigurationWrapper:
             "enable": lambda v: v.lower() == "true",
             "refinefit_on_gpu": lambda v: v.lower() == "true",
             "trust_region_steps": float,
+            "derivatives": str,
         })
         cls.refine_fitting_enabled = refine_fitting_node_params['enable']
         cls.is_refinefit_on_gpu = refine_fitting_node_params['refinefit_on_gpu']
@@ -132,6 +133,11 @@ class ConfigurationWrapper:
         # is shortened along its direction before the worse-error test. 0 disables it (pre-0.3 behaviour).
         # Absent in older configs -> default 1 grid step (see gem/core/quadratic_refine.trust_region_clip).
         cls.refine_trust_region_steps = refine_fitting_node_params.get('trust_region_steps', 1.0)
+        # Derivative signals for the fine fit: "precomputed" for the whole grid at setup (GEM's original way) or
+        # "on_demand" per batch at the winners' neighbours only (gem.fitting.derivatives). Absent -> precomputed.
+        cls.refine_derivatives = refine_fitting_node_params.get('derivatives', 'precomputed')
+        if cls.refine_derivatives not in ('precomputed', 'on_demand'):
+            raise ValueError(f"refine_fitting/@derivatives must be 'precomputed' or 'on_demand', not {cls.refine_derivatives!r}")
      
         # Optional analysis params
         opt_node = cls.search_space.get("optional_analysis_params", {})
@@ -175,6 +181,11 @@ class ConfigurationWrapper:
         cls.default_exponents.update(cls.parse_attrs(cls.search_space.get("default_exponents"), {
             "num_exponents": int, "min_exponent": float, "max_exponent": float,
             "fixed_exponent": lambda v: float(v) if v.strip() else None}))
+        # DN model only: normalization gains C = c/d, log-spaced (absent -> 7 values from 5 to 2000; realistic DN pRFs on a
+        # bar stimulus, from measured DoG and CSS values via prfmodel's init_div_norm_from_dog_css: ~7-1400)
+        cls.default_normalization_gains = {"num_gains": 7, "min_gain": 5.0, "max_gain": 2000.0}
+        cls.default_normalization_gains.update(cls.parse_attrs(cls.search_space.get("default_normalization_gains"), {
+            "num_gains": int, "min_gain": float, "max_gain": float}))
 
         # default hrf
         cls.default_hrf = cls.parse_attrs(cls.search_space.get("default_hrf"), {

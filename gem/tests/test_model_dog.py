@@ -7,7 +7,6 @@ import shutil
 
 import numpy as np
 
-from gem.fitting.dog_fit import DoGFit
 from gem.model.prf_DoG_model import PRFDoGModel
 from gem.space.PRFSpace import PRFSpace
 
@@ -44,11 +43,11 @@ def test_validity_keeps_the_surround_wider_than_the_centre():
 def test_each_dog_point_maps_to_its_centre_and_surround_basis_columns():
     dog_space, basis = _spaces()
     D, B = dog_space.multi_dim_points_cpu, basis.multi_dim_points_cpu
-    c, s = DoGFit.basis_columns(dog_space, basis)
+    c, s = PRFDoGModel.regressor_columns(dog_space, [basis])
     assert np.array_equal(B[c], D[:, [0, 1, 2]]) and np.array_equal(B[s], D[:, [0, 1, 3]])
     # also after a cut of the DoG grid
     dog_space.keep_points(np.arange(len(D)) % 3 != 0)
-    c, s = DoGFit.basis_columns(dog_space, basis)
+    c, s = PRFDoGModel.regressor_columns(dog_space, [basis])
     D = dog_space.multi_dim_points_cpu
     assert np.array_equal(B[c], D[:, [0, 1, 2]]) and np.array_equal(B[s], D[:, [0, 1, 3]])
 

@@ -365,7 +365,7 @@ def test_matched_error_terms_map_positive_infinity_to_negative():
     """A degenerate model signal must score as the *worst* fit, not the best.
 
     orthonormalize_modelled_signals() flags a model signal whose norm blew up (the pRF drifted out
-    of the stimulus aperture) by setting its whole column to +inf. get_valid_refined_data() then
+    of the stimulus aperture) by setting its whole column to +inf. OneAmplitudeFit.not_better() then
     treats a smaller error as "the refinement made things worse", so +inf has to be folded to -inf or
     those vertices score as perfect fits and never revert to their grid point.
 

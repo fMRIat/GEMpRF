@@ -31,11 +31,12 @@ from gem.model.prf_gaussian_model import PRFGaussianModel
 from gem.space.PRFSpace import PRFSpace
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
-from gem.fitting.dog_fit import DoGFit
+from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
+from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
+from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives
 from gem.analysis.prf_analysis import PRFAnalysis
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 from gem.utils import oom_retry
-from gem.model.selected_prf_model import SelectedPRFModel
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.model.prf_stimulus import Stimulus
 from gem.utils.logger import Logger
@@ -59,8 +60,6 @@ from gem.utils.gem_h5_file_handler import H5FileManager
 from gem.signals.hrf_generator import spm_hrf_compat
 
 class GEMpRFAnalysis:
-    __selected_prf_model = SelectedPRFModel.NoneType
-
     # A refined fit is not trusted (and the vertex reverts to its coarse grid point) once it moves
     # more than this many grid steps away from the grid point in x, y or sigma.
     MAX_GRID_STEPS_AWAY = 10
@@ -76,10 +75,11 @@ class GEMpRFAnalysis:
         "sigma_too_far": 16,  # |refined - coarse| in sigma > MAX_GRID_STEPS_AWAY * sigma_step
         "zero_signal":   32,  # refined model timecourse all-zero -> R2 = -2 (individual-run path only)
         "exponent_too_far": 64,  # |refined - coarse| in the CSS log exponent > MAX_GRID_STEPS_AWAY * its step
+        "gain_too_far": 128,     # |refined - coarse| in the DN log normalization gain > MAX_GRID_STEPS_AWAY * its step
     }
     #: per-run fallback counters (the reason bits plus totals)
     FALLBACK_STAT_KEYS = ("total", "worse_error", "nan_refined", "x_too_far", "y_too_far", "sigma_too_far",
-                          "exponent_too_far", "zero_signal", "on_grid")
+                          "exponent_too_far", "gain_too_far", "zero_signal", "on_grid")
 
     @classmethod
     def get_hrf_curve(cls, cfg, stimulus : Stimulus):
@@ -147,57 +147,8 @@ class GEMpRFAnalysis:
 
         return stimulus
         
-    @classmethod
-    def get_prf_spatial_points(cls, cfg)-> np.ndarray:
-        search_space_xx = np.linspace(-float(cfg.default_spatial_grid["visual_field_radius"]), float(cfg.default_spatial_grid["visual_field_radius"]), int(cfg.default_spatial_grid["num_horizontal_prfs"])) # nCols
-        search_space_yy = np.linspace(-float(cfg.default_spatial_grid["visual_field_radius"]), float(cfg.default_spatial_grid["visual_field_radius"]), int(cfg.default_spatial_grid["num_vertical_prfs"])) # nRows
-        x_mesh, y_mesh = np.meshgrid(search_space_xx, search_space_yy) # NOTE: (col, row)
-        spatial_points_xy = np.column_stack((y_mesh.ravel(), x_mesh.ravel())) # (col i.e. x, row i.e. y)        
-        return spatial_points_xy
-    
-    @classmethod
-    def get_additional_dimensions(cls, cfg, selected_prf_model : SelectedPRFModel):
-        if selected_prf_model in (SelectedPRFModel.GAUSSIAN, SelectedPRFModel.GAUSSIAN_1D):
-            if cfg.optional_analysis_params['enable'] and cfg.optional_analysis_params['sigmas']['use_from_file']: # Get user defined custom values for sigma from H5 file
-                search_space_sigma_range = H5FileManager.get_key_value(filepath=cfg.optional_analysis_params['filepath'], key = cfg.optional_analysis_params['sigmas']['key'])
-                if search_space_sigma_range is None:
-                    Logger.print_red_message(f"Could not load sigma range from file: {cfg.optional_analysis_params['filepath']} with key: {cfg.optional_analysis_params['sigmas']['key']}", print_file_name=False)
-                    sys.exit(1)
-            else: # if user hasn't specifed anything, use default values
-                search_space_sigma_range = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas'])) # 0.5 to 1.5
-
-            additional_dimensions = PRFSpace.make_extra_dimensions(search_space_sigma_range)
-        elif selected_prf_model == SelectedPRFModel.CSS:          # Kay's (size, log n), see PRFCSSModel
-            sizes = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas']))
-            ex = cfg.default_exponents
-            log_n = () if ex.get('fixed_exponent') is not None else (np.log(np.geomspace(ex['min_exponent'], ex['max_exponent'], ex['num_exponents'])),)
-            additional_dimensions = PRFSpace.make_extra_dimensions(sizes, *log_n)
-        elif selected_prf_model == SelectedPRFModel.DoG:
-            centre = np.linspace(float(cfg.default_sigmas['min_sigma']), float(cfg.default_sigmas['max_sigma']), int(cfg.default_sigmas['num_sigmas']))
-            sur = cfg.default_surround_sigmas
-            additional_dimensions = PRFSpace.make_extra_dimensions(centre, np.geomspace(sur['min_sigma'], sur['max_sigma'], sur['num_sigmas']))
-        else:
-            raise ValueError("Invalid PRF Model")
-
-        return additional_dimensions
-
-    @classmethod
-    def get_selected_prf_model(cls, cfg):
-        if cfg.pRF_model_details['model'] == "2d_gaussian":
-            cls.__selected_prf_model = SelectedPRFModel.GAUSSIAN
-        elif cfg.pRF_model_details['model'] == "1d_gaussian":
-            cls.__selected_prf_model = SelectedPRFModel.GAUSSIAN_1D
-        elif cfg.pRF_model_details['model'] == "dog":
-            cls.__selected_prf_model = SelectedPRFModel.DoG
-        elif cfg.pRF_model_details['model'] == "css":
-            cls.__selected_prf_model = SelectedPRFModel.CSS
-        else:
-            raise ValueError("Invalid PRF Model")
-
-        return cls.__selected_prf_model
-
     @classmethod    
-    def compute_orthonormalized_signals(cls, O_gpu, prf_space : PRFSpace, prf_model : PRFModel, stimulus : Stimulus, cfg, stimulus_task_name : str = None):
+    def compute_orthonormalized_signals(cls, O_gpu, prf_space : PRFSpace, prf_model : PRFModel, stimulus : Stimulus, cfg, stimulus_task_name : str = None, derivatives=True):
         # model signals
         S_batches = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=None, cfg=cfg)
 
@@ -205,7 +156,7 @@ class GEMpRFAnalysis:
 
         # model derivatives signals
         dS_dtheta_batches_list = []
-        if cfg.refine_fitting_enabled:
+        if cfg.refine_fitting_enabled and derivatives:
             num_theta = prf_model.num_dimensions
             for theta_idx in range(num_theta):
                 dS_dtheta_batches = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=theta_idx, cfg=cfg)
@@ -295,20 +246,27 @@ class GEMpRFAnalysis:
 
     @classmethod
     def get_refined_signals_cpu(cls, refined_prf_params_XY : np.ndarray, prf_model : PRFModel, stimulus : Stimulus, cfg):
-        refined_S_batches_gpu = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=cp.asnumpy(refined_prf_params_XY), points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=None, cfg=cfg)            
-        
-        refined_S_cpu = []
-        # refined signal batches could be present on different GPUs
-        for batch_idx in range(len(refined_S_batches_gpu)):
-            device_id = refined_S_batches_gpu[batch_idx].device.id
-            with cp.cuda.Device(device_id):
-                refined_signal_batch_cpu = cp.asnumpy(refined_S_batches_gpu[batch_idx])
-                refined_S_cpu.append(refined_signal_batch_cpu)
-        
-        refined_S_cpu = np.concatenate(refined_S_cpu, axis=0)
-        # # refined_S_cpu = cp.asnumpy(cp.concatenate(refined_S_batches_gpu, axis=0))
+        return model_signals_cpu(refined_prf_params_XY, prf_model, stimulus, cfg)
 
-        return refined_S_cpu
+    @classmethod
+    def build_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus):
+        """The model's fit (individual runs): its signals, its derivative signals and the scorer for its number of
+        linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit)."""
+        segments = prf_model.signal_models(prf_space)
+        with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives
+        precomputed = with_derivatives and cfg.refine_derivatives == "precomputed"
+        S_batches, dS_batches_list = [], None
+        for model, space in segments:
+            S, dS = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=space, prf_model=model, stimulus=stimulus,
+                                                        cfg=cfg, derivatives=precomputed)
+            S_batches += S
+            dS_batches_list = dS if dS_batches_list is None else [a + b for a, b in zip(dS_batches_list, dS)]
+        derivatives = None
+        if with_derivatives:
+            derivatives = PrecomputedDerivatives(dS_batches_list) if precomputed else OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
+        if prf_model.linear_amplitudes == 1:
+            return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg)
+        return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg)
 
     @classmethod
     def cut_low_coverage_grid_points(cls, cfg, prf_space, prf_model, stimuli):
@@ -378,37 +336,6 @@ class GEMpRFAnalysis:
         return lo, hi, prf_space.get_grid_axes()
 
     @classmethod
-    def get_valid_refined_data(cls, refined_matching_results_XY, Y_signals_gpu, O_gpu, prf_model, stimulus, coarse_e,  best_fit_proj , coarse_pRF_estimations, cfg, grid_steps, grid_bounds=None):
-        refined_matching_results_XY = cls.apply_trust_region(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, cfg, grid_bounds)
-
-        # refined S batches
-        refined_S_batches_gpu = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=cp.asnumpy(refined_matching_results_XY), points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=None, cfg=cfg)
-
-        # refined S' batches
-        orthonormalized_S_cm_gpu_batches, _ = SignalSynthesizer.orthonormalize_modelled_signals(O_gpu=O_gpu,
-                                                                                                model_signals_rm_batches=refined_S_batches_gpu,
-                                                                                                dS_dtheta_rm_batches_list=[])
-        # refined error: only the matched pair y_i . s'_i is needed, so take the per-signal projection
-        # directly instead of forming the full (num_Y_signals, num_Y_signals) product and reading its
-        # diagonal (that product grew quadratically with the batch size for a linear amount of data)
-        refined_error_vector = cp.asnumpy(GridFit.compute_matched_error_terms(Y_signals_gpu, orthonormalized_S_cm_gpu_batches))
-
-        # ...get the locations where the errors are getting worse (ideally (refined - coarse) should be >0)
-        coarse_error_vector = cp.asnumpy(coarse_e[cp.arange(coarse_e.shape[0]), cp.asarray(best_fit_proj)])
-        diff = refined_error_vector - coarse_error_vector
-        worse_error_mask = (~np.isnan(diff)) & (diff < 0)  # unchanged expression / behaviour
-        worse_error_mask |= cp.asnumpy(prf_model.infeasible(refined_matching_results_XY))  # outside the model's definition
-
-        # zero-signal reverts are handled implicitly (an all-zero refined timecourse means
-        # the pRF drifted out of the aperture -> caught by the worse-error / too-far reasons, with
-        # R2's own -2 sentinel as the final guard). We therefore do NOT scan the full signal matrix
-        # on the device here (that temporary was doubling GPU memory in the hot batch loop); the
-        # zero count for the report is read back cheaply from the R2 result instead.
-        # returns (refined_XY, stats, records); callers use the records to build the h5 side table.
-        return cls.apply_grid_fallback(refined_matching_results_XY, coarse_pRF_estimations, grid_steps,
-                                       worse_error_mask=worse_error_mask, prf_model=prf_model)
-
-    @classmethod
     def apply_grid_fallback(cls, refined_XY, coarse_XY, grid_steps, worse_error_mask=None, zero_mask=None, prf_model=None):
         """
         Revert a vertex completely to its coarse grid point whenever the refined fit is not
@@ -476,6 +403,7 @@ class GEMpRFAnalysis:
             "y_too_far": 0,
             "sigma_too_far": 0,
             "exponent_too_far": 0,
+            "gain_too_far": 0,
             "zero_signal": int(zero_mask.sum()),
             "on_grid": int(revert_mask.sum()),
         }
@@ -651,178 +579,72 @@ class GEMpRFAnalysis:
         return Y_signals_cpu
 
     @classmethod
-    def get_dog_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, measured_data_filepath, timer=None, batch_size_override=None):
-        """DoG counterpart of get_pRF_estimations: grid search, fine fit and fallback on the DoG grid, scored from
-        the Gaussian basis (gem.fitting.dog_fit). Returns the same five values; the fifth holds sigma2 and the
-        surround/centre amplitude ratio."""
-        fit = prf_analysis.dog_fit
+    def get_pRF_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, measured_data_filepath, timer=None, batch_size_override=None):
+        """Grid search, fine fit, fallback and R^2 for one input, the same steps for every model; the model's fit
+        (build_fit) supplies the score. Returns (estimates (V, d), R^2 (V, 1), fallback stats, fallback records,
+        extra outputs: the output columns beyond x, y, sigma and the fit's own, e.g. a DoG amplitude ratio)."""
+        fit = prf_analysis.fit
         timer = timer if timer is not None else PhaseTimer(enabled=False)
-        grid_steps, grid_bounds = prf_space.get_grid_steps(), cls.grid_bounds(prf_space, prf_model)
-        points = prf_space.multi_dim_points_cpu
+        grid_steps = prf_space.get_grid_steps()
+        grid_bounds = cls.grid_bounds(prf_space, prf_model)  # trust region: limits and local steps
         stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
-        fb_parts, params_parts, r2_parts, ratio_parts = ([], [], []), [], [], []
+        # per-vertex rejection detail for the h5 /grid_fallback group (only flagged vertices)
+        fb_parts = ([], [], [])
+        params_parts, r2_parts, extra_parts = [], [], []
 
         Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
         total_y_signals = Y_signals_cpu.shape[1]
-        batch_size = cls.get_y_batch_size(cfg, total_y_signals, int(fit.batch_starts[-1]), override=batch_size_override)
+        batch_size = cls.get_y_batch_size(cfg, total_y_signals, fit.num_signals, override=batch_size_override)
         for start in range(0, total_y_signals, batch_size):
             Y = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(Y_signals_cpu[:, start:start + batch_size],))
             with timer.phase("grid search"):
-                P = GridFit.compute_error_matrix(Y, prf_analysis.orthonormalized_S_batches)
-                winners, e_grid = fit.grid_search(P)
-            winners = cp.asnumpy(winners)
-            params = points[winners]
+                winners, state = fit.grid_search(Y)
+            params = fit.grid_points(winners)
+            records = None
             if cfg.refine_fitting_enabled:
-                with timer.phase("refine"):
-                    columns = prf_space.neighbour_columns(winners)
-                    refined = cp.asnumpy(RefineFit.get_refined_fit_results(prf_space, winners, fit.neighbour_vectors(Y, P, columns), columns))
+                with timer.phase("neighbour columns"):
+                    columns = RefineFit.get_neighbour_columns(prf_space, winners)
+                with timer.phase("derivative gather"):
+                    vectors = fit.neighbour_vectors(Y, state, columns)
+                with timer.phase("refine solve"):
+                    refined = RefineFit.get_refined_fit_results(prf_space, winners, vectors, columns)
+                    del vectors
+                    if not fit.on_gpu:
+                        refined = cp.asnumpy(refined)
+                with timer.phase("fallback validation"):
                     refined = cls.apply_trust_region(refined, params, grid_steps, cfg, grid_bounds)
-                    e_new, _ = fit.score_at(Y, O_gpu, refined, stimulus, cfg)
-                    worse = cp.asnumpy(~(e_new >= e_grid))                        # NaN (no signal) counts as worse
-                    worse |= prf_model.infeasible(refined)                        # no longer a DoG: surround not wider
-                    params, batch_stats, records = cls.apply_grid_fallback(refined, params, grid_steps, worse_error_mask=worse, prf_model=prf_model)
+                    worse = fit.not_better(Y, state, winners, refined)
+                    worse |= cp.asnumpy(prf_model.infeasible(refined))            # outside the model's definition
+                    params, batch_stats, records = cls.apply_grid_fallback(refined, params, grid_steps,
+                                                                           worse_error_mask=worse, prf_model=prf_model)
                 for key in stats:
                     stats[key] += batch_stats[key]
-                for part, values in zip(fb_parts, cls._select_fallback_records(records, start)):
+            else:
+                stats["total"] += int(params.shape[0])
+            # the error matrix is (batch, grid) and is not needed past this point: release it before R^2 and the
+            # next batch allocate theirs
+            del state
+
+            with timer.phase("R2"):
+                r2_batch, extras = fit.r2(Y, params)
+            if records is not None:
+                # zero-signal vertices are flagged by R2 with the -2 sentinel (prf_r2_variance_explain)
+                stats["zero_signal"] += int(np.count_nonzero(r2_batch == -2.0))
+                for part, values in zip(fb_parts, cls._select_fallback_records(records, start, r2_batch=r2_batch)):
                     if len(values):
                         part.append(values)
-            else:
-                stats["total"] += len(params)
-            e, ratio = fit.score_at(Y, O_gpu, params, stimulus, cfg)
-            # R2 = explained / nuisance-projected energy: e^2 is the energy of the best fit (as y . s' squared is
-            # for the Gaussian)
-            r2_parts.append(cp.asnumpy(e ** 2 / cp.sum((O_gpu @ Y) ** 2, axis=0)))
-            params_parts.append(params)
-            ratio_parts.append(cp.asnumpy(ratio))
-            del P, Y
+            params_parts.append(cp.asnumpy(params))
+            r2_parts.append(cp.asnumpy(r2_batch))
+            extra_parts.append(extras)
+            del winners, Y
 
         params = np.concatenate(params_parts)
-        records = cls._finalize_fallback_records(*fb_parts, num_params=4, param_columns=prf_model.fit_columns)
-        return params, np.concatenate(r2_parts)[:, None], stats, records, {"sigma2": params[:, 3], "surround_amplitude_ratio": np.concatenate(ratio_parts)}
-
-    @classmethod
-    def get_pRF_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, measured_data_filepath, timer=None, batch_size_override=None):
-        valid_refined_prf_points_XY = None
-        r2_results = None
-        timer = timer if timer is not None else PhaseTimer(enabled=False)
-
-        # per-dimension grid spacing (cached on prf_space) and per-run fallback counters
-        grid_steps = prf_space.get_grid_steps()
-        grid_bounds = cls.grid_bounds(prf_space, prf_model)  # trust region: no limit outward from the grid edge
-        grid_fallback_stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
-        # per-vertex rejection detail for the h5 /grid_fallback group (only flagged vertices)
-        fb_index_parts, fb_reason_parts, fb_refined_parts = [], [], []
-
-        Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
-        total_y_signals = Y_signals_cpu.shape[1]
-        batch_size = cls.get_y_batch_size(cfg, total_y_signals, len(prf_space.multi_dim_points_cpu),
-                                          override=batch_size_override)
-        for current_batch_idx in range(0, total_y_signals, batch_size):
-            Y_signals_batch_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(Y_signals_cpu[:, current_batch_idx: current_batch_idx + batch_size],))
-
-            # error: grid search over every model signal. The derivative error terms are NOT computed
-            # here -- they are only read at the neighbourhood of the winner, which is not known until
-            # the argmax below has run (see GridFit).
-            isResultOnGPU = ((cfg.is_refinefit_on_gpu & cfg.refine_fitting_enabled) | (not cfg.refine_fitting_enabled))
-            with timer.phase("grid search"):
-                best_fit_proj, e = GridFit.get_error_terms(isResultOnGPU=isResultOnGPU,
-                                                           Y_signals_gpu=Y_signals_batch_gpu,
-                                                           S_prime_cm_batches_gpu=prf_analysis.orthonormalized_S_batches)
-
-            # Logger.print_green_message(f"error computed for batch {current_batch_idx} - {current_batch_idx + min(batch_size, total_y_signals-current_batch_idx) }...", print_file_name=False)
-
-            # NOTE: RefineFit produces results in (X, Y) format
-            # perform refine search, the obtained refined results will be in the (X, Y) format
-            if cfg.refine_fitting_enabled:
-                # evaluate e and de/dtheta straight into the (num_Y_signals, max_neighbours) shape the
-                # refinement reads, instead of over the whole grid
-                with timer.phase("neighbour columns"):
-                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj)
-                with timer.phase("derivative gather"):
-                    e_neighbour_terms = GridFit.gather_neighbour_terms(e, neighbour_columns)
-                    de_neighbour_terms = GridFit.accumulate_derivative_neighbour_terms(Y_signals_batch_gpu,
-                                                                                       prf_analysis.orthonormalized_dS_dtheta_batches_list,
-                                                                                       neighbour_columns)
-                    refine_input_vecs = GridFit.build_refine_input_vectors(e_neighbour_terms, de_neighbour_terms, isResultOnGPU)
-                    del e_neighbour_terms, de_neighbour_terms
-
-                with timer.phase("refine solve"):
-                    refined_matching_results_XY = RefineFit.get_refined_fit_results(prf_space,
-                                                                                    best_fit_proj,
-                                                                                    refine_input_vecs,
-                                                                                    neighbour_columns)
-                del refine_input_vecs
-        
-            # NOTE: The coarse_estimation values are in XY format (i.e. (col, row) format)
-            coarse_pRF_estimations = (prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_gpu)[isResultOnGPU][best_fit_proj]
-            
-            # validate if the refined pRF estimations are really improving the error value, and for the pRF points where error is getting worse, keep the coarse pRF estimations
-            batch_fallback_records = None
-            if cfg.refine_fitting_enabled:
-                with timer.phase("fallback validation"):
-                    valid_refined_prf_points_XY_batch, batch_fallback_stats, batch_fallback_records = GEMpRFAnalysis.get_valid_refined_data(refined_matching_results_XY,
-                                                                                              Y_signals_gpu=Y_signals_batch_gpu,
-                                                                                              O_gpu=O_gpu,
-                                                                                              prf_model=prf_model,
-                                                                                              stimulus=stimulus,
-                                                                                              coarse_e=e,
-                                                                                              best_fit_proj=best_fit_proj,
-                                                                                              coarse_pRF_estimations=coarse_pRF_estimations,
-                                                                                              cfg=cfg,
-                                                                                              grid_steps=grid_steps,
-                                                                                              grid_bounds=grid_bounds)
-                for key in grid_fallback_stats:
-                    grid_fallback_stats[key] += batch_fallback_stats[key]
-            else:
-                valid_refined_prf_points_XY_batch = coarse_pRF_estimations
-                grid_fallback_stats["total"] += int(coarse_pRF_estimations.shape[0])
-
-            # compute timecourses for refined pRF estimated params
-            with timer.phase("refined signals"):
-                valid_refined_S_cpu_batch = GEMpRFAnalysis.get_refined_signals_cpu(valid_refined_prf_points_XY_batch, prf_model, stimulus, cfg)
-
-            # compute Variance Explained
-            with timer.phase("R2"):
-                r2_results_batch = R2.get_r2_num_den_method_with_epsilon_as_yTs(Y_signals_batch_gpu, O_gpu, valid_refined_prf_points_XY_batch, valid_refined_S_cpu_batch).reshape(-1, 1)
-
-            # zero-signal vertices are flagged by R2 with the -2 sentinel (see prf_r2_variance_explain);
-            # count them for the report without any extra signal scan.
-            if cfg.refine_fitting_enabled:
-                grid_fallback_stats["zero_signal"] += int(np.count_nonzero(r2_results_batch == -2.0))
-                # per-vertex rejection detail: fold in the zero-signal reason (R2 == -2), offset the
-                # batch-local indices to global vertex indices, keep only the flagged vertices.
-                idx, rsn, ref = cls._select_fallback_records(batch_fallback_records, current_batch_idx, r2_batch=r2_results_batch)
-                if idx.size:
-                    fb_index_parts.append(idx)
-                    fb_reason_parts.append(rsn)
-                    fb_refined_parts.append(ref)
-
-            # concatenate the batch results
-            # NOTE: the refined timecourses are deliberately NOT accumulated. They are only needed to
-            # compute this batch's R2 (just above); the one caller that wanted them across batches is
-            # commented out in individual_run(), so growing a (num_vertices, num_frames) array by
-            # repeated np.concatenate was several hundred MB of pure waste per file.
-            if current_batch_idx == 0:
-                valid_refined_prf_points_XY = valid_refined_prf_points_XY_batch
-                r2_results = r2_results_batch
-            else:
-                valid_refined_prf_points_XY = np.concatenate((valid_refined_prf_points_XY, valid_refined_prf_points_XY_batch), axis = 0)                    
-                r2_results = np.concatenate((r2_results, r2_results_batch), axis = 0)            
-
-            # NOTE: release this batch's GPU arrays before the next iteration allocates its own. The
-            # error matrix is (batch_size, num_model_signals) float64 -- 6.6 GiB at batch_size=1137 on
-            # a 785k-point grid -- and `e` stayed bound across the loop boundary, so the next batch's
-            # matrix was built while the previous one was still resident. That is a third full copy on
-            # top of the two get_y_batch_size() budgets for, and it is what made <batches auto="true">
-            # run out of memory: the sizing was right, the accounting was not.
-            del e, best_fit_proj, Y_signals_batch_gpu
-
-        grid_fallback_records = cls._finalize_fallback_records(fb_index_parts, fb_reason_parts, fb_refined_parts,
-                                                               num_params=int(np.asarray(grid_steps).shape[0]),
-                                                               param_columns=prf_model.fit_columns)
-        params = prf_model.to_output(cp.asnumpy(valid_refined_prf_points_XY))
-        extra_outputs = {name: params[:, col] for col, name in enumerate(prf_model.output_columns) if col >= 3}
-        return valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records, extra_outputs
+        records = cls._finalize_fallback_records(*fb_parts, num_params=int(np.asarray(grid_steps).shape[0]),
+                                                 param_columns=prf_model.fit_columns)
+        output = prf_model.to_output(params)
+        extra_outputs = {name: output[:, col] for col, name in enumerate(prf_model.output_columns) if col >= 3}
+        extra_outputs.update({name: np.concatenate([e[name] for e in extra_parts]) for name in extra_parts[0]})
+        return params, np.concatenate(r2_parts), stats, records, extra_outputs
 
     ##########################################################---------------------------------RUN---------------------------------################################################
     @classmethod
@@ -850,7 +672,7 @@ class GEMpRFAnalysis:
 
     @classmethod
     def concatenated_run(cls, cfg, prf_model, prf_space, report):
-        if prf_model.model_type in (SelectedPRFModel.DoG, SelectedPRFModel.CSS):
+        if prf_model.linear_amplitudes != 1 or prf_model.nonlinear_before_hrf:
             raise NotImplementedError(f"the {cfg.pRF_model_details['model']} model supports individual runs only (concatenated runs: not yet)")
         # cfg = GEMpRFAnalysis.load_config(config_filepath=config_filepath) # load default config
         default_gpu_id = ggm.get_instance().default_gpu_id
@@ -1197,19 +1019,8 @@ class GEMpRFAnalysis:
 
         #...compute Model Signals
         _t_model_signals = time.time()
-        # the DoG is evaluated from a Gaussian basis: its signals are the ones synthesized
-        is_dog = prf_model.model_type == SelectedPRFModel.DoG
-        signal_model, signal_space = prf_model.basis(prf_space) if is_dog else (prf_model, prf_space)
-        prf_analysis = PRFAnalysis(prf_space=signal_space, stimulus=stimulus) # to hold all the information about this analysis run,  # NOTE: PRFAnalysis class will be helpful for the concatenation runs, where you can store the results with different stimulus in corresponding objects (i.e. prf_analysis)
-        prf_analysis.orthonormalized_S_batches, prf_analysis.orthonormalized_dS_dtheta_batches_list = cls.compute_orthonormalized_signals(O_gpu=O_gpu,
-                                                                                                                                    prf_space= signal_space,
-                                                                                                                                    prf_model= signal_model,
-                                                                                                                                    stimulus= stimulus,
-                                                                                                                                    cfg = cfg)
-        if is_dog:
-            prf_analysis.dog_fit = DoGFit(prf_space, signal_space, signal_model, prf_analysis.orthonormalized_S_batches,
-                                          prf_analysis.orthonormalized_dS_dtheta_batches_list)
-        estimate = cls.get_dog_estimations if is_dog else cls.get_pRF_estimations
+        prf_analysis = PRFAnalysis(prf_space=prf_space, stimulus=stimulus)
+        prf_analysis.fit = cls.build_fit(cfg, O_gpu, prf_space, prf_model, stimulus)
         report.set_setup_timing(model_signals_sec=time.time() - _t_model_signals)
         # Synthesis reserves far more pool than the fit keeps (a 15k model-curve chunk is 10.1 GiB at
         # 301x301). Give those blocks back now, or the pool holds ~98% of the card in fragments and
@@ -1251,7 +1062,7 @@ class GEMpRFAnalysis:
             try:
                 timer = PhaseTimer(enabled=cfg.write_debug_info)
                 valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records, extra_outputs = GEMpRFAnalysis._run_with_oom_retry(
-                    lambda batch_size_override: estimate(
+                    lambda batch_size_override: cls.get_pRF_estimations(
                         cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis,
                         measured_data_filepath, timer=timer,
                         batch_size_override=batch_size_override),

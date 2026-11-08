@@ -1,5 +1,6 @@
-"""Tier-a (CPU) tests of gem.core.two_amplitudes (with the DoG's sign rule) and of the DoG helpers in
-gem.fitting.dog_fit: the score against an independent bounded least-squares solver, gradients by finite differences.
+"""Tier-a (CPU) tests of gem.core.two_amplitudes (with the DoG's sign rule) and of the two-amplitude fit's helpers
+(gem.fitting.two_amplitude_fit, with the DoG's regressors): the score against an independent bounded least-squares
+solver, gradients by finite differences.
 
     python -m pytest gem/tests/test_core_two_amplitudes.py -q
 """
@@ -7,7 +8,16 @@ import numpy as np
 from scipy.optimize import lsq_linear
 
 from gem.core import two_amplitudes
-from gem.fitting.dog_fit import SURROUND, neighbour_vectors, pair_terms
+from gem.fitting.two_amplitude_fit import neighbour_vectors, pair_terms
+from gem.model.prf_DoG_model import PRFDoGModel
+
+SURROUND = PRFDoGModel.second_sign
+LAYOUT = PRFDoGModel.regressor_derivatives
+
+
+def per_parameter(gaussian_derivatives, layout):
+    """The Gaussian derivatives (x, y, sigma) of one regressor, arranged per DoG parameter (None: not moved)."""
+    return [gaussian_derivatives[k] if k is not None else None for k in layout]
 
 
 def score(*a, **k):
@@ -125,8 +135,9 @@ def test_pair_terms_and_neighbour_vectors_match_finite_differences_of_real_signa
         return sc_[0], ss_[0], dsc[:, 0], dss[:, 0]
 
     s_c, s_s, ds_c, ds_s = parts(theta)
-    r, dr = pair_terms(s_c, s_s, ds_c, ds_s)
-    vec = neighbour_vectors(y @ s_c, y @ s_s, r, ds_c @ y, ds_s @ y, dr)
+    r, dr = pair_terms(s_c, s_s, per_parameter(ds_c, LAYOUT[0]), per_parameter(ds_s, LAYOUT[1]))
+    dp = [np.array([0.0 if d is None else d @ y for d in per_parameter(ds, lay)]) for ds, lay in ((ds_c, LAYOUT[0]), (ds_s, LAYOUT[1]))]
+    vec = neighbour_vectors(y @ s_c, y @ s_s, r, dp[0], dp[1], dr, SURROUND)
     h = 1e-6
     for k in range(4):
         st = h * np.eye(4)[k]

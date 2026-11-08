@@ -8,7 +8,7 @@
 <root version="0.2.1">
   <!-- Path information -->
   <path_to_append>.../</path_to_append>
-  <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off -->
+  <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1" derivatives="precomputed"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off. derivatives: "precomputed" (derivative signals of the whole grid at setup) or "on_demand" (per batch, only where the fine fit reads them) -->
 
   <!-- Stimulus data -->
   <stimulus comment="Only in Nifti format">
@@ -97,7 +97,7 @@
 
   <!-- Analysis Model -->
   <pRF_model>
-    <model>2d_gaussian</model> <!-- 2d_gaussian, 1d_gaussian, dog, css -->
+    <model>2d_gaussian</model> <!-- 2d_gaussian, 1d_gaussian, dog, css, dn -->
   </pRF_model>
 
   <!-- Measured data section -->
@@ -140,6 +140,7 @@
     <default_sigmas num_sigmas="16" min_sigma="0.5" max_sigma="5"/>
     <default_surround_sigmas num_sigmas="16" min_sigma="1" max_sigma="16"/> <!-- dog model only: surround sigmas, log-spaced; the grid keeps surround > centre -->
     <default_exponents num_exponents="8" min_exponent="0.05" max_exponent="1" fixed_exponent=""/> <!-- css model only: exponents n, log-spaced; the css grid reads default_sigmas as pRF sizes sigma/sqrt(n). fixed_exponent empty: n is fitted; a value (e.g. 0.25): n is held there and not fitted -->
+    <default_normalization_gains num_gains="7" min_gain="5" max_gain="2000"/> <!-- dn model only: normalization gains C = c/d, log-spaced; dn also uses default_sigmas (activation) and default_surround_sigmas (normalization) -->
     <nDCT value="1" comment="DCT bases to account for low frequency drift. Generate (2 * nDCT + 1) cosine regressors"/>
   </search_space>
 </root>

@@ -96,7 +96,10 @@ def solve(points, values, gradients, mask=None, center=None, method=None, diagno
 
     points    : (B, n, d) neighbour coordinates (absolute)
     values    : (B, n) score at the neighbours
-    gradients : (B, n, d) score gradient at the neighbours
+    gradients : (B, n, d) score gradient at the neighbours, or None to fit the values alone (a model without
+                derived derivatives; the 3^d neighbourhood has enough points: 27 for 10 coefficients at d = 3).
+                CPU study 2026-11-07 (`.claude/multiparam-models-findings.md` section 12): the gradients help the
+                Gaussian clearly, the 4-parameter DoG and CSS about equally.
     mask      : (B, n) bool, True for neighbours that exist / are valid (default: all)
     center    : (B, d) or None. If given, fit in offsets from it (better conditioned).
     method    : "normal" solves the (n_coef x n_coef) normal equations M^T M coef = M^T rhs; "pinv" applies
@@ -113,14 +116,18 @@ def solve(points, values, gradients, mask=None, center=None, method=None, diagno
     Invalid neighbours are removed by zeroing their rows in M and in the right-hand side, which leaves
     the least-squares solution identical to fitting the valid rows only.
     """
-    xp = xp or array_namespace(points, values, gradients)
+    xp = xp or array_namespace(points, values)
     points = xp.asarray(points, dtype=xp.float64)
     B_, n, d = points.shape
     coords = points if center is None else points - xp.asarray(center, dtype=xp.float64)[:, None, :]
     M = design_rows(coords, xp)
-    rhs = rhs_vector(xp.asarray(values, dtype=xp.float64), xp.asarray(gradients, dtype=xp.float64), xp)
+    values = xp.asarray(values, dtype=xp.float64)
+    if gradients is None:                                       # value rows only
+        M, rhs, rows_per_point = M.reshape(B_, n, d + 1, -1)[:, :, 0, :], values, 1
+    else:
+        rhs, rows_per_point = rhs_vector(values, xp.asarray(gradients, dtype=xp.float64), xp), d + 1
     if mask is not None:
-        row_mask = xp.repeat(xp.asarray(mask, dtype=bool), d + 1, axis=1)
+        row_mask = xp.repeat(xp.asarray(mask, dtype=bool), rows_per_point, axis=1)
         M = xp.where(row_mask[..., None], M, 0.0)
         rhs = xp.where(row_mask, xp.nan_to_num(rhs), 0.0)
 

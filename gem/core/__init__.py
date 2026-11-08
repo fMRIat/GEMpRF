@@ -9,5 +9,5 @@ Modules
 -------
 quadratic_refine  GEM's non-iterative fine fit for any number of parameters, and its trust region
 coverage          per-vertex stimulus coverage of a pRF
-two_amplitudes    GEM's score for models with two linear amplitudes (DoG, DN), with a sign rule
+two_amplitudes    GEM's score for models with two linear amplitudes (DoG, DN), with a sign rule for the second
 """
