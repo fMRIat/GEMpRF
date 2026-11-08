@@ -92,6 +92,7 @@ def test_apply_grid_fallback():
         "sigma_too_far": 1,
         "exponent_too_far": 0,
         "gain_too_far": 0,
+        "ellipticity_too_far": 0,
         "zero_signal": 0,
         "on_grid": 4,        # distinct reverted vertices (rows 1-4)
     }
@@ -99,7 +100,7 @@ def test_apply_grid_fallback():
     # per-vertex records: a full-length reason bitmask + the ORIGINAL (pre-revert) refined params.
     bits = GEMpRFAnalysis.FALLBACK_REASON_BITS
     reason = records["reason"]
-    assert reason.dtype == np.uint8
+    assert reason.dtype == np.uint16
     assert reason[0] == 0                                    # row 0 kept -> no reason bit
     assert reason[1] == bits["x_too_far"]
     assert reason[2] == bits["nan_refined"]
@@ -166,7 +167,7 @@ def test_select_and_finalize_fallback_records():
 
     packed = GEMpRFAnalysis._finalize_fallback_records([idx], [rsn], [ref], num_params=3)
     assert packed["vertex_index"].dtype == np.int32 and list(packed["vertex_index"]) == [101, 102, 103]
-    assert packed["reason"].dtype == np.uint8
+    assert packed["reason"].dtype == np.uint16
     assert packed["refined_params"].shape == (3, 3)
     assert packed["reason_bits"] == bits and packed["param_columns"] == "Centerx0,Centery0,sigmaMajor"
 
@@ -195,7 +196,7 @@ def test_write_grid_fallback_group(tmp_path):
         g = f["grid_fallback"]
         assert list(g["vertex_index"][()]) == [5, 42]
         assert g["vertex_index"].dtype == np.int32
-        assert g["reason"].dtype == np.uint8 and list(g["reason"][()]) == [4, 34]
+        assert g["reason"].dtype == np.uint16 and list(g["reason"][()]) == [4, 34]
         assert g["refined_params"].shape == (2, 3)
         # legend is stored purely as datasets (no group attributes)
         assert not dict(g.attrs)

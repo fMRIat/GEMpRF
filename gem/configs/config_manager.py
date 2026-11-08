@@ -186,6 +186,11 @@ class ConfigurationWrapper:
         cls.default_normalization_gains = {"num_gains": 7, "min_gain": 5.0, "max_gain": 2000.0}
         cls.default_normalization_gains.update(cls.parse_attrs(cls.search_space.get("default_normalization_gains"), {
             "num_gains": int, "min_gain": float, "max_gain": float}))
+        # elliptical Gaussian only: ellipticity grid (e1, e2) up to the largest aspect ratio (absent -> 7 values each, up
+        # to 3; measured early-visual pRFs have aspect ratios below ~2, Lerma-Usabiaga et al. 2021)
+        cls.default_ellipticities = {"num_ellipticities": 7, "max_aspect_ratio": 3.0}
+        cls.default_ellipticities.update(cls.parse_attrs(cls.search_space.get("default_ellipticities"), {
+            "num_ellipticities": int, "max_aspect_ratio": float}))
 
         # default hrf
         cls.default_hrf = cls.parse_attrs(cls.search_space.get("default_hrf"), {

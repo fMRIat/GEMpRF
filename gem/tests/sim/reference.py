@@ -23,7 +23,9 @@ Gaussians, so a positive amplitude_surround is a suppressive surround, ``css`` (
 al. 2013): amplitude * HRF * (G . S)^n, the exponent applied to the summed stimulus before the HRF, and ``dn``
 (mu_x, mu_y, sigma_activation, sigma_normalization, normalization_gain; Aqil, Knapen & Dumoulin 2021, prfmodel's
 DivNorm divided by its d): amplitude * u_a / (1 + C u_n) - baseline * C u_n / (1 + C u_n) before the HRF, with u
-the fraction of each Gaussian's volume on the stimulus, sum(G . S) * pixel area / (2 pi sigma^2).
+the fraction of each Gaussian's volume on the stimulus, sum(G . S) * pixel area / (2 pi sigma^2), and
+``elliptical_gaussian`` (mu_x, mu_y, sigma_major, sigma_minor, theta): exp(-(u^2 / sigma_major^2 + v^2 / sigma_minor^2) / 2)
+in coordinates (u, v) rotated by theta (the major axis' angle from the x axis).
 """
 from dataclasses import dataclass, field
 
@@ -34,7 +36,8 @@ MODELS = {"gaussian_2d": (("mu_x", "mu_y", "sigma"), ("amplitude",)),
           "gaussian_1d": (("mu", "sigma"), ("amplitude",)),
           "dog": (("mu_x", "mu_y", "sigma_center", "sigma_surround"), ("amplitude_center", "amplitude_surround")),
           "css": (("mu_x", "mu_y", "sigma", "n"), ("amplitude",)),
-          "dn": (("mu_x", "mu_y", "sigma_activation", "sigma_normalization", "normalization_gain"), ("amplitude", "baseline"))}
+          "dn": (("mu_x", "mu_y", "sigma_activation", "sigma_normalization", "normalization_gain"), ("amplitude", "baseline")),
+          "elliptical_gaussian": (("mu_x", "mu_y", "sigma_major", "sigma_minor", "theta"), ("amplitude",))}
 
 
 def parameter_names(model):
@@ -43,6 +46,22 @@ def parameter_names(model):
 
 def linear_names(model):
     return MODELS[model][1]
+
+
+def elliptical_size_e(params):
+    """Elliptical (mu_x, mu_y, sigma_major, sigma_minor, theta) in GEM's fit coordinates (mu_x, mu_y, size, e1, e2):
+    size = sqrt(sigma_major sigma_minor), (e1, e2) = ln(sigma_major / sigma_minor) (cos 2 theta, sin 2 theta)."""
+    P = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    eps = np.log(P[:, 2] / P[:, 3])
+    return np.c_[P[:, :2], np.sqrt(P[:, 2] * P[:, 3]), eps * np.cos(2 * P[:, 4]), eps * np.sin(2 * P[:, 4])]
+
+
+def elliptical_from_size_e(coords):
+    """Inverse of elliptical_size_e, theta in [0, pi)."""
+    K = np.atleast_2d(np.asarray(coords, dtype=np.float64))
+    eps = np.hypot(K[:, 3], K[:, 4])
+    return np.c_[K[:, :2], K[:, 2] * np.exp(eps / 2), K[:, 2] * np.exp(-eps / 2),
+                 np.mod(0.5 * np.arctan2(K[:, 4], K[:, 3]), np.pi)]
 
 
 def css_size_log_n(params):
@@ -197,6 +216,16 @@ def pixel_area(stim: RefStimulus):
     return (2 * stim.radius / (cols - 1)) * (2 * stim.radius / (rows - 1))
 
 
+def elliptical_weights(x, y, params):
+    """(n, pixels) elliptical Gaussian, peak 1, for (n, 5) mu_x, mu_y, sigma_major, sigma_minor, theta."""
+    P = np.atleast_2d(np.asarray(params, dtype=np.float64))
+    col = lambda k: P[:, k][:, None]  # noqa: E731
+    dx, dy = x[None, :] - col(0), y[None, :] - col(1)
+    c, s = np.cos(col(4)), np.sin(col(4))
+    u, v = dx * c + dy * s, -dx * s + dy * c
+    return np.exp(-0.5 * ((u / col(2)) ** 2 + (v / col(3)) ** 2))
+
+
 def volume_drive(params, stim: RefStimulus):
     """(n, T_hi) fraction of each Gaussian's volume on the stimulus, for (n, 3) mu_x, mu_y, sigma."""
     params = np.atleast_2d(np.asarray(params, dtype=np.float64))
@@ -223,6 +252,10 @@ def predict(model, params, amplitudes, stim: RefStimulus):
     if model == "css":
         params = np.atleast_2d(np.asarray(params, dtype=np.float64))
         return amplitudes[:, :1] * bold_signals(params[:, :3], stim, exponent=params[:, 3])
+    if model == "elliptical_gaussian":
+        x, y = stim.pixel_coordinates()
+        neural = neural_drive(elliptical_weights(x, y, params), stim)
+        return amplitudes[:, :1] * sample_frames(convolve_causal(neural, hrf_curve(stim)), stim)
     if model == "dn":
         r_a, r_n = dn_regressors(params, stim)
         return amplitudes[:, :1] * r_a - amplitudes[:, 1:2] * r_n

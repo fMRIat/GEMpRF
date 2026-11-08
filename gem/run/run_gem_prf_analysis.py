@@ -65,7 +65,7 @@ class GEMpRFAnalysis:
     MAX_GRID_STEPS_AWAY = 10
 
     # Bit values for the per-vertex rejection reason stored in the h5 /grid_fallback group.
-    # A vertex can trip several reasons at once, so the reasons are OR-ed into a single uint8.
+    # A vertex can trip several reasons at once, so the reasons are OR-ed into a single uint16.
     # This dict is the single source of truth: the writer emits its bit->name legend into the file.
     FALLBACK_REASON_BITS = {
         "worse_error":   1,   # refinement increased the error (individual-run path only)
@@ -76,10 +76,11 @@ class GEMpRFAnalysis:
         "zero_signal":   32,  # refined model timecourse all-zero -> R2 = -2 (individual-run path only)
         "exponent_too_far": 64,  # |refined - coarse| in the CSS log exponent > MAX_GRID_STEPS_AWAY * its step
         "gain_too_far": 128,     # |refined - coarse| in the DN log normalization gain > MAX_GRID_STEPS_AWAY * its step
+        "ellipticity_too_far": 256,  # |refined - coarse| in an elliptical pRF's e1 or e2 > MAX_GRID_STEPS_AWAY * its step
     }
     #: per-run fallback counters (the reason bits plus totals)
     FALLBACK_STAT_KEYS = ("total", "worse_error", "nan_refined", "x_too_far", "y_too_far", "sigma_too_far",
-                          "exponent_too_far", "gain_too_far", "zero_signal", "on_grid")
+                          "exponent_too_far", "gain_too_far", "ellipticity_too_far", "zero_signal", "on_grid")
 
     @classmethod
     def get_hrf_curve(cls, cfg, stimulus : Stimulus):
@@ -352,7 +353,7 @@ class GEMpRFAnalysis:
         ``records`` is a small dict carrying the per-vertex rejection detail for the h5
         ``/grid_fallback`` group (the callers add the batch offset + the zero-signal reason, then
         select the flagged vertices):
-          * ``reason``      -- uint8 per-point bitmask (see ``FALLBACK_REASON_BITS``)
+          * ``reason``      -- uint16 per-point bitmask (see ``FALLBACK_REASON_BITS``)
           * ``refined_pre`` -- float32 copy of the ORIGINAL (pre-revert) refined params
         """
         bits = cls.FALLBACK_REASON_BITS
@@ -404,6 +405,7 @@ class GEMpRFAnalysis:
             "sigma_too_far": 0,
             "exponent_too_far": 0,
             "gain_too_far": 0,
+            "ellipticity_too_far": 0,
             "zero_signal": int(zero_mask.sum()),
             "on_grid": int(revert_mask.sum()),
         }
@@ -411,7 +413,7 @@ class GEMpRFAnalysis:
             stats[name] += int(too_far[:, col].sum())
 
         # Per-point reason bitmask (cheap boolean-OR over the batch vertex axis).
-        reason = np.zeros(num_points, dtype=np.uint8)
+        reason = np.zeros(num_points, dtype=np.uint16)
         reason[worse_error_mask] |= bits["worse_error"]
         reason[nan_mask]         |= bits["nan_refined"]
         for col, name in enumerate(axis_bits):
@@ -430,7 +432,7 @@ class GEMpRFAnalysis:
         individual-run path passes ``r2_batch``; the concatenated path does not compute it), then
         offset the batch-local indices by the batch's global start.
 
-        Returns ``(global_index int32, reason uint8, refined_params float32[K, D])`` for the
+        Returns ``(global_index int32, reason uint16, refined_params float32[K, D])`` for the
         flagged vertices only (``K`` is usually a tiny fraction of the batch).
         """
         reason = records["reason"]
@@ -456,13 +458,13 @@ class GEMpRFAnalysis:
         if index_parts:
             records = {
                 "vertex_index": np.concatenate(index_parts).astype(np.int32),
-                "reason": np.concatenate(reason_parts).astype(np.uint8),
+                "reason": np.concatenate(reason_parts).astype(np.uint16),
                 "refined_params": np.concatenate(refined_parts, axis=0).astype(np.float32),
             }
         else:
             records = {
                 "vertex_index": np.empty(0, dtype=np.int32),
-                "reason": np.empty(0, dtype=np.uint8),
+                "reason": np.empty(0, dtype=np.uint16),
                 "refined_params": np.empty((0, num_params), dtype=np.float32),
             }
         records.update(legend)

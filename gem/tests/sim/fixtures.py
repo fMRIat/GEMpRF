@@ -37,7 +37,8 @@ STIM_3N2 = os.path.join(REPO_GEM_DIR, "tests", "testdata", "simulated", "3n2", "
 CONFIG_TEMPLATE = os.path.join(REPO_GEM_DIR, "configs", "analysis_configs", "analysis_config.xml")
 
 #: reference model name -> GEM <pRF_model><model> value, for models GEM can fit today
-GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog", "css": "css", "dn": "dn"}
+GEM_MODEL_NAMES = {"gaussian_2d": "2d_gaussian", "gaussian_1d": "1d_gaussian", "dog": "dog", "css": "css", "dn": "dn",
+                   "elliptical_gaussian": "elliptical_gaussian"}
 
 #: (set, CNR, noise) combinations per suite; n vertices per set
 SUITES = {
@@ -187,6 +188,13 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
         node.set("num_exponents", str(len(ex)))
         node.set("min_exponent", f"{ex.min():g}")
         node.set("max_exponent", f"{ex.max():g}")
+    if "ellipticity_1" in axes:                                    # elliptical: e1, e2 up to the largest aspect ratio
+        e = axes["ellipticity_1"]
+        node = ss.find("default_ellipticities")
+        if node is None:
+            node = ET.SubElement(ss, "default_ellipticities")
+        node.set("num_ellipticities", str(len(e)))
+        node.set("max_aspect_ratio", f"{np.exp(e.max()):g}")
     if "log_normalization_gain" in axes:                           # DN: log-spaced normalization gains
         gains = np.exp(axes["log_normalization_gain"])
         node = ss.find("default_normalization_gains")

@@ -79,6 +79,13 @@ def default_grid(model, radius=13.5, n_xy=51):
                          "log_normalization_gain": np.log(np.geomspace(5.0, 2000.0, 7))},
                         valid=lambda P: disc(radius)(P) & (P[:, 3] > P[:, 2]),
                         to_params=lambda K: np.c_[K[:, :4], np.exp(K[:, 4])])
+    if model == "elliptical_gaussian":
+        # GEM's elliptical grid (gem.model.prf_elliptical_model): size and ellipticity (e1, e2) up to aspect ratio 3
+        xy, e = np.linspace(-radius, radius, n_xy), np.linspace(-np.log(3.0), np.log(3.0), 7)
+        return GridSpec({"mu_x": xy, "mu_y": xy.copy(), "size": np.linspace(0.5, 5.0, 8), "ellipticity_1": e,
+                         "ellipticity_2": e.copy()},
+                        valid=lambda P: disc(radius)(P) & (P[:, 3] ** 2 + P[:, 4] ** 2 <= np.log(3.0) ** 2 * (1 + 1e-9)),
+                        to_params=ref.elliptical_from_size_e)
     if model == "gaussian_1d":
         # GEM's 1-D grid: num_horizontal_prfs positions over +-radius, |mu| < radius; the 2-D sigmas
         return GridSpec({"mu": np.linspace(-radius, radius, n_xy), "sigma": np.linspace(0.5, 5.0, 8)},
@@ -148,6 +155,13 @@ def hard_cases(model, stim_radius=10.0):
             "below_grid_exponent": (np.array([[2.0, 1.0, 0.25, 0.03]]), [[1.0]]),
             "aperture_edge": (np.array([[r * 0.85, 0.0, 0.5, 0.2], [0.0, -r * 0.9, 0.5, 0.2]]), [[1.0]]),
         }
+    if model == "elliptical_gaussian":
+        return {
+            "round": (np.array([[2.0, 1.0, 1.5, 1.5, 0.0]]), [[1.0]]),                   # aspect ratio 1: theta undefined
+            "elongated": (np.array([[2.0, 1.0, 2.0, 1.0, 0.3]]), [[1.0]]),               # aspect ratio 2
+            "theta_wrap": (np.array([[2.0, 1.0, 2.0, 1.2, 0.98 * np.pi]]), [[1.0]]),     # theta near pi = near 0
+            "aperture_edge": (np.array([[r * 0.85, 0.0, 1.5, 1.0, 1.0], [0.0, -r * 0.9, 1.5, 1.0, 2.0]]), [[1.0]]),
+        }
     if model == "dn":
         a = [[DN_AMPLITUDE, DN_AMPLITUDE * DOG_SURROUND_AMPLITUDE[1] / 20.0]]          # surround ratio 0.08 at C = 20
         return {
@@ -206,8 +220,15 @@ def peak_normalization_drive(P, stim):
     return np.concatenate([ref.volume_drive(keys[i:i + 2000], stim).max(1) for i in range(0, len(keys), 2000)])[inverse.ravel()]
 
 
+# Measured elliptical pRFs in early visual cortex: aspect ratios below ~2, possibly close to round (Lerma-Usabiaga,
+# Winawer & Wandell 2021, J Neurosci 41:3410; ratios of ~1.5 cannot be told from a circle); orientation uniform.
+ELLIPSE_ASPECT_RATIO = (1.0, 2.0)
+
+
 def plausible(model, stim=None):
     """Predicate restricting truths to measured pRFs (None: no restriction); DN needs the stimulus (its drive)."""
+    if model == "elliptical_gaussian":
+        return lambda P: P[:, 2] / P[:, 3] <= ELLIPSE_ASPECT_RATIO[1]
     if model == "dn":
         (c0, c1), (r0, r1), (k0, k1) = DOG_CENTER_SIGMA, DOG_SIGMA_RATIO, DN_COMPRESSION
 

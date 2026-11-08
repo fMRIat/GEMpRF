@@ -17,3 +17,4 @@ class SelectedPRFModel(Enum):
     NoneType = 3
     GAUSSIAN_1D = 4
     DN = 5
+    ELLIPTICAL = 6

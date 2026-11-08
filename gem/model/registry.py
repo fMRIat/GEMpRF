@@ -5,10 +5,11 @@ A new model is one PRFModel subclass plus one entry here; the run code has no pe
 from gem.model.prf_css_model import PRFCSSModel
 from gem.model.prf_DoG_model import PRFDoGModel
 from gem.model.prf_dn_model import PRFDNModel
+from gem.model.prf_elliptical_model import PRFEllipticalModel
 from gem.model.prf_gaussian_1d_model import PRFGaussian1DModel
 from gem.model.prf_gaussian_model import PRFGaussianModel
 
-MODELS = {model.config_name: model for model in (PRFGaussianModel, PRFGaussian1DModel, PRFDoGModel, PRFCSSModel, PRFDNModel)}
+MODELS = {model.config_name: model for model in (PRFGaussianModel, PRFGaussian1DModel, PRFDoGModel, PRFCSSModel, PRFDNModel, PRFEllipticalModel)}
 
 
 def model_class(cfg):

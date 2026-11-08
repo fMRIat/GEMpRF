@@ -97,7 +97,7 @@
 
   <!-- Analysis Model -->
   <pRF_model>
-    <model>2d_gaussian</model> <!-- 2d_gaussian, 1d_gaussian, dog, css, dn -->
+    <model>2d_gaussian</model> <!-- 2d_gaussian, 1d_gaussian, dog, css, dn, elliptical_gaussian -->
   </pRF_model>
 
   <!-- Measured data section -->
@@ -141,6 +141,7 @@
     <default_surround_sigmas num_sigmas="16" min_sigma="1" max_sigma="16"/> <!-- dog model only: surround sigmas, log-spaced; the grid keeps surround > centre -->
     <default_exponents num_exponents="8" min_exponent="0.05" max_exponent="1" fixed_exponent=""/> <!-- css model only: exponents n, log-spaced; the css grid reads default_sigmas as pRF sizes sigma/sqrt(n). fixed_exponent empty: n is fitted; a value (e.g. 0.25): n is held there and not fitted -->
     <default_normalization_gains num_gains="7" min_gain="5" max_gain="2000"/> <!-- dn model only: normalization gains C = c/d, log-spaced; dn also uses default_sigmas (activation) and default_surround_sigmas (normalization) -->
+    <default_ellipticities num_ellipticities="7" max_aspect_ratio="3"/> <!-- elliptical_gaussian model only: num_ellipticities values for each of e1, e2 = ln(aspect ratio) (cos 2theta, sin 2theta), up to max_aspect_ratio; default_sigmas are the sizes sqrt(sigma_major * sigma_minor) -->
     <nDCT value="1" comment="DCT bases to account for low frequency drift. Generate (2 * nDCT + 1) cosine regressors"/>
   </search_space>
 </root>

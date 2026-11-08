@@ -93,8 +93,10 @@ class ResultFileWriter:
         centerx  = params_xy[:, 0].astype(np.float32)
         centery  = params_xy[:, 1].astype(np.float32)
         sigma_mj = np.abs(params_xy[:, 2]).astype(np.float32)
-        theta    = np.zeros(params_xy.shape[0], dtype=np.float32)
-        sigma_mn = np.zeros(params_xy.shape[0], dtype=np.float32)
+        # an elliptical model passes its own Theta and sigmaMinor as extra outputs
+        extra_params = dict(extra_params or {})
+        theta    = np.asarray(extra_params.pop('Theta', np.zeros(params_xy.shape[0])), dtype=np.float32)
+        sigma_mn = np.abs(np.asarray(extra_params.pop('sigmaMinor', np.zeros(params_xy.shape[0])))).astype(np.float32)
         r2       = np.asarray(r2).ravel().astype(np.float32)
         has_modelpred = modelpred is not None
 
@@ -193,7 +195,7 @@ class ResultFileWriter:
 
         g = f.create_group('grid_fallback')
         g.create_dataset('vertex_index',   data=vertex_index.astype(np.int32))
-        g.create_dataset('reason',         data=np.asarray(records['reason']).astype(np.uint8))
+        g.create_dataset('reason',         data=np.asarray(records['reason']).astype(np.uint16))
         g.create_dataset('refined_params', data=np.asarray(records['refined_params']).astype(np.float32))
 
         # legend so `reason` decodes without any external doc. Stored purely as datasets (visible in
@@ -205,5 +207,5 @@ class ResultFileWriter:
             legend = ', '.join(f'{int(bit)}={name}' for name, bit in ordered)
             g.create_dataset('reason_legend',      data=str(legend))
             g.create_dataset('reason_bit_names',   data=np.array([n for n, _ in ordered], dtype=str_dt))
-            g.create_dataset('reason_bit_values',  data=np.array([int(b) for _, b in ordered], dtype=np.uint8))
+            g.create_dataset('reason_bit_values',  data=np.array([int(b) for _, b in ordered], dtype=np.uint16))
         g.create_dataset('param_columns',          data=str(param_columns))

@@ -30,13 +30,16 @@ ESTIMATE_FIELDS = {
     "css": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma": "sigmaMajor", "n": "exponent"},
     "dn": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma_activation": "sigmaMajor", "sigma_normalization": "sigma2",
            "normalization_gain": "normalization_gain"},
+    "elliptical_gaussian": {"mu_x": "Centerx0", "mu_y": "Centery0", "sigma_major": "sigmaMajor", "sigma_minor": "sigmaMinor",
+                            "theta": "Theta"},
 }
 
 #: coordinates GEM fits a model in, where they differ from its parameters: errors are scored there, against the
 #: grid steps of those axes (CSS: Kay's size, well determined, and log n, hardly determined by a bar stimulus)
 FIT_COORDINATES = {"css": (("mu_x", "mu_y", "size", "log_n"), ref.css_size_log_n),
                    "dn": (("mu_x", "mu_y", "sigma_activation", "sigma_normalization", "log_normalization_gain"),
-                          lambda P: np.c_[P[:, :4], np.log(P[:, 4])])}
+                          lambda P: np.c_[P[:, :4], np.log(P[:, 4])]),
+                   "elliptical_gaussian": (("mu_x", "mu_y", "size", "ellipticity_1", "ellipticity_2"), ref.elliptical_size_e)}
 
 #: coverage below this marks an estimate as weakly identifiable (gem.core.coverage)
 COVERAGE_THRESHOLD = 0.8
@@ -81,7 +84,7 @@ def interior_mask(model, P, stim_radius):
     two regimes are scored separately: the interior measures the fitter, the edge its behaviour on
     weakly identifiable pRFs.
     """
-    if model in ("gaussian_2d", "dog", "dn"):    # DoG / DN: by its centre / activation Gaussian
+    if model in ("gaussian_2d", "dog", "dn", "elliptical_gaussian"):   # DoG / DN: centre / activation; ellipse: major
         return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] <= stim_radius
     if model == "css":                           # by Kay's pRF size sigma / sqrt(n)
         return np.hypot(P[:, 0], P[:, 1]) + 2.0 * P[:, 2] / np.sqrt(P[:, 3]) <= stim_radius
@@ -171,7 +174,7 @@ def feasibility(model, est, n):
     out = {}
     for name in ESTIMATE_FIELDS[model].values():
         out[f"nonfinite_{name}"] = int(np.count_nonzero(~np.isfinite(est[name][:n])))
-    sizes = ["sigmaMajor"] + (["sigma2"] if model in ("dog", "dn") else [])
+    sizes = ["sigmaMajor"] + (["sigma2"] if model in ("dog", "dn") else []) + (["sigmaMinor"] if model == "elliptical_gaussian" else [])
     out["size_not_positive"] = int(sum(np.count_nonzero(est[k][:n] <= 0) for k in sizes))
     r2 = est["R2"][:n]
     flagged = np.isin(r2, R2_FLAGS)
@@ -182,6 +185,9 @@ def feasibility(model, est, n):
     if model == "dog":
         out["surround_not_wider"] = int(np.count_nonzero(est["sigma2"][:n] <= est["sigmaMajor"][:n]))
         out["surround_not_suppressive"] = int(np.count_nonzero(est["surround_amplitude_ratio"][:n] > 0))
+    if model == "elliptical_gaussian":
+        out["minor_above_major"] = int(np.count_nonzero(est["sigmaMinor"][:n] > est["sigmaMajor"][:n] * (1 + 1e-6)))
+        out["theta_outside_0_pi"] = int(np.count_nonzero((est["Theta"][:n] < 0) | (est["Theta"][:n] >= np.pi + 1e-6)))
     if model == "dn":
         out["normalization_not_wider"] = int(np.count_nonzero(est["sigma2"][:n] <= est["sigmaMajor"][:n]))
         out["gain_not_positive"] = int(np.count_nonzero(est["normalization_gain"][:n] <= 0))
@@ -213,7 +219,7 @@ def r2_consistency(truth, est, Y, out_dir):
         unit = lambda s: s / np.linalg.norm(s, axis=1, keepdims=True)                 # noqa: E731
         s_a, s_n = (unit(ref.project_out(r, Q)) for r in ref.dn_regressors(E, stim))
         e = two_amplitudes.score(np.sum(yp * s_a, 1), np.sum(yp * s_n, 1), np.sum(s_a * s_n, 1), second_sign=-1)[0]
-    elif model == "css":
+    elif model in ("css", "elliptical_gaussian"):
         s = ref.project_out(ref.predict(model, E, np.ones((n, 1)), stim), Q)
         e = np.sum(yp * s, 1) / np.linalg.norm(s, axis=1)
     else:
