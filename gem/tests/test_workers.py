@@ -1,7 +1,8 @@
 """One worker per GPU over the inputs (gem.utils.workers) and the host stores they share (gem.utils.host_store).
 
 CPU: the workers fill the store together and every one maps that copy, the share of a dead worker is filled by
-another, the dtype falls back as memory allows; the inputs split without overlap; a worker takes its own GPU. GPU: two
+another, the dtype falls back as memory allows; the inputs split without overlap; a worker takes its own GPU; the
+shared directories of killed runs are removed and a worker ends with its parent. GPU: two
 workers write the estimates of one process, with both host stores (staged signals, derivatives) shared; the inputs of
 failed workers run in the parent.
 
@@ -56,7 +57,8 @@ def _worker(k, n, shared, calls, dies=False):
 
 def _start(*args, **kwargs):
     import multiprocessing
-    p = multiprocessing.get_context("fork").Process(target=_worker, args=args, kwargs=kwargs)
+    # spawn, not fork: the test process runs threads, and a forked child can inherit a lock one of them holds
+    p = multiprocessing.get_context("spawn").Process(target=_worker, args=args, kwargs=kwargs)
     p.start()
     return p
 
@@ -115,6 +117,43 @@ def test_worker_alive_reads_the_process_state(monkeypatch, tmp_path):
     assert workers.alive(0) and not workers.alive(1)
     zombie.wait()
     assert not workers.alive(1)                                                # collected: no such process
+
+
+def test_stale_shared_directories_are_removed(tmp_path):
+    import json
+    import subprocess
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    for name, pids in (("gem-killed", [ended.pid]), ("gem-running", [ended.pid, os.getpid()]), ("gem-starting", None)):
+        (tmp_path / name).mkdir()
+        if pids:
+            (tmp_path / name / workers.PIDS).write_text(json.dumps(pids))
+    workers.remove_stale(str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ["gem-running", "gem-starting"]
+
+
+def test_a_worker_ends_with_its_parent(tmp_path):
+    """A parent killed outright (kill -9) takes its worker with it."""
+    import signal
+    import subprocess
+    import sys
+    child = ("import os, sys, time; from gem.utils import workers; workers.die_with_parent(os.getppid()); "
+             f"open({str(tmp_path / 'pid')!r}, 'w').write(str(os.getpid())); time.sleep(120)")
+    parent = subprocess.Popen([sys.executable, "-c", f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)"],
+                              env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(HERE))))
+    for _ in range(600):
+        if (tmp_path / "pid").exists() and (tmp_path / "pid").read_text():
+            break
+        time.sleep(0.1)
+    pid = int((tmp_path / "pid").read_text())
+    assert workers._running(pid)
+    parent.send_signal(signal.SIGKILL)
+    parent.wait()
+    for _ in range(100):
+        if not workers._running(pid):
+            break
+        time.sleep(0.1)
+    assert not workers._running(pid)
 
 
 def test_workers_share_the_inputs_without_overlap(monkeypatch, tmp_path):

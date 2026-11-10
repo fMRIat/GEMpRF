@@ -395,7 +395,9 @@ def test_matched_error_terms_map_positive_infinity_to_negative():
         f"degenerate signal scored {matched[3]}, expected -inf (or NaN)"
     assert not np.isposinf(matched).any(), "no +inf may survive"
     finite = [i for i in range(num_signals) if i != 3]
-    np.testing.assert_allclose(matched[finite], np.diagonal(Y.T @ S_prime)[finite], rtol=0, atol=1e-12)
+    with np.errstate(invalid="ignore"):                               # the inf column
+        reference = np.diagonal(Y.T @ S_prime)
+    np.testing.assert_allclose(matched[finite], reference[finite], rtol=0, atol=1e-12)
 
 
 def test_narrow_derivative_gemm_matches_the_full_width_product():

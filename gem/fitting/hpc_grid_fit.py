@@ -12,6 +12,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import cupy as cp
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
+from gem.fitting.grid_search import on_gpu, on_default_gpu
 
 class GridFit:
     # Target size of the transient product that is held while one column slice is written into the
@@ -60,7 +61,7 @@ class GridFit:
         # non-contiguous one across devices
         with cp.cuda.Device(Y_signals_gpu.device.id):
             contiguous = cp.ascontiguousarray(Y_signals_gpu)
-        return cp.array(contiguous)
+        return on_gpu(contiguous, device_id)
 
     @classmethod
     def compute_error_matrix(cls, Y_signals_gpu, S_prime_cm_gpu_batches, out=None, accumulate=False):
@@ -122,7 +123,7 @@ class GridFit:
 
                 # finally, get the "error" result back to the default device
                 with cp.cuda.Device(default_gpu_id):
-                    chunk_on_default = chunk_e_result_gpu if device_id == default_gpu_id else cp.array(chunk_e_result_gpu)
+                    chunk_on_default = on_default_gpu(chunk_e_result_gpu)
                     target = out[:, column_idx + slice_start : column_idx + slice_stop]
                     if accumulate:
                         target += chunk_on_default
@@ -189,8 +190,7 @@ class GridFit:
             else:
                 with cp.cuda.Device(device_id):
                     contiguous_chunk = cp.ascontiguousarray(batch)
-                with cp.cuda.Device(default_gpu_id):
-                    chunk_on_default = cp.array(contiguous_chunk)
+                chunk_on_default = on_default_gpu(contiguous_chunk)
 
             with cp.cuda.Device(default_gpu_id):
                 Y_slice = Y_signals_gpu[:, column_idx : column_idx + num_signals_current_batch]
@@ -301,7 +301,7 @@ class GridFit:
                     del narrow_de_dtheta_gpu
 
                     with cp.cuda.Device(default_gpu_id):
-                        out[theta] += gathered if device_id == default_gpu_id else cp.asarray(gathered)
+                        out[theta] += on_default_gpu(gathered)
                     del gathered
 
             column_idx = column_idx + chunk_width

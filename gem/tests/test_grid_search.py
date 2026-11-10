@@ -37,7 +37,8 @@ def test_one_amplitude_search_finds_the_dense_argmax(gpu):
     S[:, 700] = S[:, 300]                                             # a tie: the first column wins
     fetch, n = gpu.batch_fetcher([cp.asarray(S[:, :600]), cp.asarray(S[:, 600:])])
     win, best = gpu.one_amplitude_search(cp.asarray(Y), fetch, n)
-    e = Y.T @ S
+    with np.errstate(invalid="ignore"):                               # the inf column
+        e = Y.T @ S
     e[~np.isfinite(e) | np.isnan(e)] = -np.inf
     assert np.array_equal(cp.asnumpy(win), np.argmax(e, axis=1))
     np.testing.assert_allclose(cp.asnumpy(best), e.max(axis=1), rtol=1e-12)

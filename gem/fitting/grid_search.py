@@ -62,20 +62,24 @@ def _device():
     return cp.cuda.Device(ggm.get_instance().default_gpu_id)
 
 
-def on_default_gpu(a):
-    """``a`` on the default GPU: itself if it is there, else a copy that is complete when this returns. A copy from
-    another GPU is queued on the default GPU's stream, which waits neither for the work that wrote ``a`` on its own GPU
+def on_gpu(a, device_id):
+    """``a`` on GPU ``device_id``: itself if it is there, else a copy that is complete when this returns. A copy from
+    another GPU is queued on the target GPU's stream, which waits neither for the work that wrote ``a`` on its own GPU
     nor stops that GPU's memory pool from handing ``a``'s memory out again once it is released; so wait for both
     (2 GPUs in one process, 2026-11-10: the DoG setup's gathers of its pair terms left the next cudaFree hanging, not so
     with CUDA_LAUNCH_BLOCKING=1)."""
-    if a.device.id == ggm.get_instance().default_gpu_id:
+    if a.device.id == device_id:
         return a
     with a.device:
         cp.cuda.get_current_stream().synchronize()
-    with _device():
+    with cp.cuda.Device(device_id):
         out = cp.array(a)
         cp.cuda.get_current_stream().synchronize()
     return out
+
+
+def on_default_gpu(a):
+    return on_gpu(a, ggm.get_instance().default_gpu_id)
 
 
 def _keep_better(best, win, val, arg):
