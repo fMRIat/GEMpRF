@@ -136,7 +136,7 @@ def instrument():
     """Wrap the batch loop's building blocks (see the module docstring)."""
     import cupy as cp
     from gem.core import two_amplitudes
-    from gem.fitting import derivatives, one_amplitude_fit, staged_fit, two_amplitude_fit
+    from gem.fitting import derivatives, grid_search, one_amplitude_fit, staged_fit, two_amplitude_fit
     from gem.fitting.hpc_grid_fit import GridFit
     from gem.fitting.hpc_refine_fit import RefineFit
     from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
@@ -158,7 +158,10 @@ def instrument():
     wrap(two_amplitude_fit.TwoAmplitudeFit, "_pair_terms_at", items=lambda a, k: int((np.asarray(a[2]) >= 0).sum()))
     wrap(two_amplitude_fit.TwoAmplitudeFit, "_unit_signals")
     wrap(derivatives, "take_columns", items=ncols(1), sample=True)
-    wrap(derivatives, "scores_at", items=lambda a, k: int((np.asarray(a[2]) >= 0).sum()))
+    for name in ("one_amplitude_search", "two_amplitude_search"):
+        wrap(grid_search, name)
+    wrap(grid_search, "dots", items=lambda a, k: int((np.asarray(a[2]) >= 0).sum()))
+    wrap(grid_search.PairPlan, "__init__", "PairPlan")
     wrap(derivatives._OnDemand, "_synthesize", "_OnDemand._synthesize", items=ncols(1), sample=True)
     wrap(one_amplitude_fit, "model_signals_cpu", items=ncols(0))
     wrap(SignalSynthesizer, "compute_signals_batches", items=ncols(1, "prf_multi_dim_points_cpu"), sample=True)
@@ -212,8 +215,8 @@ def instrument_phases(vertices=None, batch_size=None):
         Y = load(cls, *args, **kwargs)
         return Y[:, :vertices] if vertices else Y
 
-    def sized(cls, cfg, total, num_signals, override=None):
-        size = sizer(cls, cfg, total, num_signals, override=override if override is not None else batch_size)
+    def sized(cls, cfg, total, bytes_per_vertex, override=None, **kwargs):
+        size = sizer(cls, cfg, total, bytes_per_vertex, override=override if override is not None else batch_size, **kwargs)
         PROF.batch_sizes.append(size)
         return size
 

@@ -1,17 +1,17 @@
 """Fit for models with one linear amplitude (Gaussian, 1-D Gaussian, CSS): the score is y . s' over the model grid.
 
-Grid search, the score and its gradient at the winner's neighbours, the refined score and R^2, as GEM computes
-them (gem.fitting.hpc_grid_fit). The winners and the fine fit run on the GPU or on the host
+Grid search (gem.fitting.grid_search: best per vertex, no (V, N) score matrix), the score and its gradient at the
+winner's neighbours, the refined score and R^2. The winners and the fine fit run on the GPU or on the host
 (refine_fitting/@refinefit_on_gpu).
 
 Without precomputed signals (``S_batches`` None, staged search: gem.fitting.staged_fit) the scores come from ``source``
-(signals synthesized for the requested grid points only), and the search's state is (None, winner score).
+(signals synthesized for the requested grid points only). The search's state is (None, winner score) either way.
 """
 import numpy as np
 import cupy as cp
 
 from gem.analysis.prf_r2_variance_explain import R2
-from gem.fitting.derivatives import scores_at
+from gem.fitting.grid_search import batch_fetcher, dots, one_amplitude_search, refine_bytes_per_vertex
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 
@@ -32,25 +32,34 @@ class OneAmplitudeFit:
         self.space, self.model, self.S, self.derivatives, self.source = prf_space, prf_model, S_batches, derivatives, source
         self.O, self.stimulus, self.cfg = O_gpu, stimulus, cfg
         self.on_gpu = bool((cfg.is_refinefit_on_gpu & cfg.refine_fitting_enabled) | (not cfg.refine_fitting_enabled))
-        self.num_signals = int(sum(b.shape[1] for b in S_batches)) if S_batches is not None else len(prf_space.multi_dim_points_cpu)
+        if S_batches is not None:
+            self.fetch, self.num_signals = batch_fetcher(S_batches)
+        else:
+            self.fetch, self.num_signals = source.exact.signals, len(prf_space.multi_dim_points_cpu)
+        self.bytes_per_vertex = refine_bytes_per_vertex(prf_space, O_gpu.shape[0])
+
+    def scores_at(self, Y, signals, columns):
+        """y . s' (V, n) at the per-vertex grid columns ``columns`` from ``signals(cols)`` (-1 and degenerate: -inf)."""
+        columns = np.asarray(columns)
+        e = GridFit._fold_positive_infinity(dots(Y, lambda c: [signals(c)], columns)[0])
+        return cp.where(cp.asarray(columns >= 0), e, -cp.inf)
 
     def candidate_scores(self, Y, columns):
         """y . s' (V, n) at the per-vertex grid columns ``columns`` (-1 -> -inf), from the on-demand source."""
-        return scores_at(Y, self.source.signals, columns)
+        return self.scores_at(Y, self.source.signals, columns)
 
     def grid_search(self, Y):
-        """Winning grid point (V,) and the error matrix (V, num_signals) with the winners. The derivative terms are
-        computed later, at the winners' neighbourhoods only (neighbour_vectors)."""
-        winners, e = GridFit.get_error_terms(isResultOnGPU=self.on_gpu, Y_signals_gpu=Y, S_prime_cm_batches_gpu=self.S)
-        return winners, (e, winners)
+        """Winning grid point (V,) and (None, its score); the scores at the neighbours are computed later
+        (neighbour_vectors)."""
+        winners, best = one_amplitude_search(Y, self.fetch, self.num_signals)
+        return (winners if self.on_gpu else cp.asnumpy(winners)), (None, best)
 
     def grid_points(self, winners):
         return (self.space.multi_dim_points_cpu, self.space.multi_dim_points_gpu)[self.on_gpu][winners]
 
     def neighbour_vectors(self, Y, state, columns):
         """[e, de/dtheta] (V, n, d + 1) at the neighbour columns; [e] (V, n, 1) for a model without derivatives."""
-        e_neighbour = (GridFit.gather_neighbour_terms(state[0], columns) if state[0] is not None
-                       else scores_at(Y, self.source.exact.signals, columns))
+        e_neighbour = self.scores_at(Y, self.fetch, columns)
         de_neighbour = None if self.derivatives is None else self.derivatives.neighbour_terms(Y, columns)
         return GridFit.build_refine_input_vectors(e_neighbour, de_neighbour, self.on_gpu)
 

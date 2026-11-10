@@ -33,7 +33,8 @@ from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
 from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
 from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
-from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals, HostCachedSignals
+from gem.fitting.grid_search import BLOCK_BYTES
+from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals, HostCachedSignals, HostCachedDerivatives
 from gem.fitting.staged_fit import StagedFit
 from gem.analysis.prf_analysis import PRFAnalysis
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
@@ -160,19 +161,15 @@ class GEMpRFAnalysis:
         
     @classmethod    
     def compute_orthonormalized_signals(cls, O_gpu, prf_space : PRFSpace, prf_model : PRFModel, stimulus : Stimulus, cfg, stimulus_task_name : str = None, derivatives=True):
-        # model signals
-        S_batches = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=None, cfg=cfg)
+        # model signals and, for the fine fit, their derivatives, in one pass over the grid
+        thetas = list(range(prf_model.num_dimensions)) if cfg.refine_fitting_enabled and derivatives else []
+        S_batches, *dS_dtheta_batches_list = SignalSynthesizer.compute_signals_batches(
+            prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model,
+            stimulus=stimulus, cfg=cfg, outputs=[None] + thetas)
 
         subcat = f"{stimulus_task_name}" if stimulus_task_name is not None else ""
-
-        # model derivatives signals
-        dS_dtheta_batches_list = []
-        if cfg.refine_fitting_enabled and derivatives:
-            num_theta = prf_model.num_dimensions
-            for theta_idx in range(num_theta):
-                dS_dtheta_batches = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model, stimulus=stimulus, derivative_wrt=theta_idx, cfg=cfg)
-                dS_dtheta_batches_list.append(dS_dtheta_batches)
-                GemWriteToFile.get_instance().write_array_to_h5(dS_dtheta_batches, variable_path=[f'model', f'{subcat}', f'model_signals_derivative_d{theta_idx}'], append_to_existing_variable=False)
+        for theta_idx, dS_dtheta_batches in zip(thetas, dS_dtheta_batches_list):
+            GemWriteToFile.get_instance().write_array_to_h5(dS_dtheta_batches, variable_path=[f'model', f'{subcat}', f'model_signals_derivative_d{theta_idx}'], append_to_existing_variable=False)
 
         # Write debug info for the raw signals BEFORE orthonormalizing: the orthonormalization is
         # allowed to release each raw batch as it consumes it (see release_inputs), which otherwise
@@ -264,7 +261,7 @@ class GEMpRFAnalysis:
         """The model's fit (individual runs): its signals, its derivative signals and the scorer for its number of
         linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit)."""
         segments = prf_model.signal_models(prf_space)
-        with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives
+        with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives and cfg.refine_derivatives != "none"
         if cfg.staged_search["enable"] and prf_model.stageable:
             return cls.build_staged_fit(cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives)
         precomputed = with_derivatives and cfg.refine_derivatives == "precomputed"
@@ -276,7 +273,7 @@ class GEMpRFAnalysis:
             dS_batches_list = dS if dS_batches_list is None else [a + b for a, b in zip(dS_batches_list, dS)]
         derivatives = None
         if with_derivatives:
-            derivatives = PrecomputedDerivatives(dS_batches_list) if precomputed else OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
+            derivatives = PrecomputedDerivatives(dS_batches_list) if precomputed else cls.derivative_source(cfg, segments, O_gpu, stimulus)
         if prf_model.linear_amplitudes == 1:
             return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg)
         return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg)
@@ -315,7 +312,7 @@ class GEMpRFAnalysis:
             Logger.print_green_message(f"Staged search: model signals synthesized per batch (host cache {mode}: "
                                        f"{values * 4 / 1e9:.1f} GB in float32, {available / 1e9:.1f} GB available)",
                                        print_file_name=False)
-        derivatives = OnDemandDerivatives(segments, O_gpu, stimulus, cfg) if with_derivatives else None
+        derivatives = cls.derivative_source(cfg, segments, O_gpu, stimulus) if with_derivatives else None
         if prf_model.linear_amplitudes == 1:
             inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, O_gpu, stimulus, cfg, source=source)
         else:
@@ -323,6 +320,25 @@ class GEMpRFAnalysis:
         Logger.print_green_message(f"Staged search: Gaussian grid of {len(seed_space.multi_dim_points_cpu)} points, then the "
                                    f"{prf_model.config_name} grid within +-{cfg.staged_search['window_steps']} steps", print_file_name=False)
         return StagedFit(inner, seed, prf_space, cfg.staged_search["window_steps"])
+
+    @classmethod
+    def derivative_source(cls, cfg, segments, O_gpu, stimulus):
+        """The fine fit's derivative signals synthesized per batch, or (derivatives="host") once into host memory if they
+        take at most 3/4 of the available memory."""
+        source = OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
+        if cfg.refine_derivatives != "host":
+            return source
+        size = 8 * int(source.starts[-1]) * O_gpu.shape[0] * max(model.num_dimensions for model, _ in segments)
+        available = available_host_memory()
+        if size > 0.75 * available:
+            Logger.print_red_message(f"Derivative signals synthesized per batch: {size / 1e9:.1f} GB do not fit in host memory "
+                                     f"({available / 1e9:.1f} GB available)", print_file_name=False)
+            return source
+        t0 = time.time()
+        cached = HostCachedDerivatives(source)
+        Logger.print_green_message(f"Derivative signals cached in host memory ({cached.host.nbytes / 1e9:.1f} GB, "
+                                   f"{time.time() - t0:.0f} s)", print_file_name=False)
+        return cached
 
     @classmethod
     def cut_low_coverage_grid_points(cls, cfg, prf_space, prf_model, stimuli):
@@ -348,15 +364,26 @@ class GEMpRFAnalysis:
         """Per-vertex ``stimulus_coverage`` (gem.core.coverage) for the final estimates, or None.
 
         ``stimuli`` is one Stimulus or a list (concatenated runs: a pixel counts as stimulated if any of
-        the runs' stimuli reaches it). Computed on the host with a separable matrix product, so it adds
-        no GPU memory. Auxiliary output: a failure here is reported and skipped, never fatal.
+        the runs' stimuli reaches it). Computed on the default GPU with a separable matrix product, a
+        block of points at a time (the grid cut asks for every grid point: on the host that was ~3 min for
+        CSS's 17M and ~20 min for DN's 150M points). Auxiliary output: a failure here is reported and
+        skipped, never fatal.
         """
         try:
             stimuli = stimuli if isinstance(stimuli, (list, tuple)) else [stimuli]
             stimulated = np.zeros(stimuli[0].resampled_data.shape[:2], dtype=bool)
             for stim in stimuli:
                 stimulated |= np.any(np.asarray(stim.resampled_data) != 0, axis=2)
-            return stimulus_coverage(np.asarray(params_xy_host), stimuli[0].x_range_cpu, stimuli[0].y_range_cpu, stimulated)
+            params = np.asarray(params_xy_host)
+            if ggm.get_instance() is None:                         # no GPU set up (unit tests): on the host
+                return stimulus_coverage(params, stimuli[0].x_range_cpu, stimuli[0].y_range_cpu, stimulated)
+            out, block = np.empty(len(params)), 1 << 21
+            with cp.cuda.Device(ggm.get_instance().default_gpu_id):
+                x, y, mask = (cp.asarray(a) for a in (stimuli[0].x_range_cpu, stimuli[0].y_range_cpu, stimulated))
+                for start in range(0, len(params), block):
+                    out[start:start + block] = cp.asnumpy(stimulus_coverage(cp.asarray(params[start:start + block]), x, y, mask,
+                                                                            chunk=1 << 16))
+            return out
         except Exception as exc:  # noqa: BLE001 -- auxiliary output must not abort the analysis
             Logger.print_yellow_message(f"stimulus_coverage not written: {exc}", print_file_name=False)
             return None
@@ -539,7 +566,7 @@ class GEMpRFAnalysis:
         return int(raw), False
 
     @classmethod
-    def get_y_batch_size(cls, cfg, total_y_signals, num_model_signals, override=None):
+    def get_y_batch_size(cls, cfg, total_y_signals, bytes_per_vertex, override=None, reserved_bytes=0):
         """Vertices per Y-batch, sized against the free VRAM actually available.
 
         ``override`` short-circuits everything below: it is the size an out-of-memory retry worked
@@ -559,18 +586,17 @@ class GEMpRFAnalysis:
         configured_batch_size = max(1, int(total_y_signals / max(1, num_batches)))
 
         try:
-            num_gpus = max(1, int(gpu_utils.get_number_of_gpus()))
             free_bytes = gpu_utils.device_available_mem_bytes(device_id=ggm.get_instance().default_gpu_id)
         except Exception as exc:
             Logger.print_red_message(f"Could not measure free GPU memory ({exc}); using <batches> as given.",
                                      print_file_name=False)
             return cls._record_batch_size(configured_batch_size)
 
-        # Per vertex on the default device: the error matrix over the whole grid (accumulated across
-        # concatenated runs, so one copy regardless of how many runs there are) plus the transient
-        # chunk copied back from one of the other devices.
-        bytes_per_vertex = num_model_signals * 8 * (1.0 + 1.0 / num_gpus)
-        affordable_batch_size = int((free_bytes * cls.BATCH_MEMORY_SAFETY_FRACTION) / max(1.0, bytes_per_vertex))
+        # ``bytes_per_vertex``: what a vertex holds on the default device, from the fit (individual runs: the fine fit's
+        # arrays, with ``reserved_bytes`` set aside for the grid search's fixed-size score blocks) or the error matrix
+        # over the whole grid (concatenated runs)
+        budget = free_bytes * cls.BATCH_MEMORY_SAFETY_FRACTION - reserved_bytes
+        affordable_batch_size = int(max(0.0, budget) / max(1.0, bytes_per_vertex))
         affordable_batch_size = max(1, min(affordable_batch_size, total_y_signals))
 
         batch_size = affordable_batch_size if auto else min(configured_batch_size, affordable_batch_size)
@@ -580,7 +606,7 @@ class GEMpRFAnalysis:
             Logger.print_green_message(
                 f"Y-batch size {direction} from {configured_batch_size} to {batch_size} vertices "
                 f"({free_bytes / 1024 ** 3:.1f} GB free on GPU {ggm.get_instance().default_gpu_id}, "
-                f"{num_model_signals} model signals).", print_file_name=False)
+                f"{bytes_per_vertex / 1024:.0f} KB per vertex).", print_file_name=False)
 
         return cls._record_batch_size(batch_size)
 
@@ -651,7 +677,8 @@ class GEMpRFAnalysis:
 
         Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
         total_y_signals = Y_signals_cpu.shape[1]
-        batch_size = cls.get_y_batch_size(cfg, total_y_signals, fit.num_signals, override=batch_size_override)
+        batch_size = cls.get_y_batch_size(cfg, total_y_signals, fit.bytes_per_vertex, override=batch_size_override,
+                                          reserved_bytes=4 * BLOCK_BYTES)
         # A fit may batch the vertices in another order (staged search: vertices with nearby Gaussian winners together,
         # so a batch shares its candidates); the results are put back into the file's order below.
         order = fit.vertex_order(Y_signals_cpu, batch_size) if hasattr(fit, "vertex_order") else None
@@ -898,7 +925,8 @@ class GEMpRFAnalysis:
         ###################               
         # json_data = None   
         total_y_signals = arr_Y_signals_cpu[0].Y_signals_cpu.shape[1]
-        batch_size = cls.get_y_batch_size(cfg, total_y_signals, len(prf_space.multi_dim_points_cpu),
+        error_matrix_bytes = len(prf_space.multi_dim_points_cpu) * 8 * (1.0 + 1.0 / max(1, int(gpu_utils.get_number_of_gpus())))
+        batch_size = cls.get_y_batch_size(cfg, total_y_signals, error_matrix_bytes,
                                           override=batch_size_override)
         for current_batch_idx in range(0, total_y_signals, batch_size):    
             # go through all datasets and compute error terms for each run

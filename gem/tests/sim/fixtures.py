@@ -234,7 +234,7 @@ def main(argv=None):
                     help="refine trust region in grid steps (0 = off, i.e. pre-change GEM); default: config template")
     ap.add_argument("--min-coverage", type=float, default=None,
                     help="grid cut: drop points whose pRF lies less than this on the stimulus (0 = off); default: template")
-    ap.add_argument("--derivatives", default=None, choices=["precomputed", "on_demand"],
+    ap.add_argument("--derivatives", default=None, choices=["precomputed", "host", "on_demand", "none"],
                     help="derivative signals for the fine fit; default: config template (precomputed)")
     ap.add_argument("--staged", type=int, default=None,
                     help="staged search with this window in grid steps (models that allow it); default: full grid search")

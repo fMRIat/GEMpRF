@@ -9,18 +9,18 @@ The fine fit reads the derivatives of the orthonormalized signals s' only at eac
 
 ``PrecomputedDerivatives`` is GEM's original way (the whole grid at setup, resident on the GPUs);
 ``OnDemandDerivatives`` synthesizes them per batch for the requested columns only (config
-refine_fitting/@derivatives="on_demand"), which needs no derivative memory at setup.
+refine_fitting/@derivatives="on_demand"), which needs no derivative memory at setup; ``HostCachedDerivatives``
+synthesizes them once into host memory ("host").
 
-``OnDemandSignals`` does the same for the signals s' themselves (staged search, gem.fitting.staged_fit), and
-``scores_at`` evaluates y_v . s' at per-vertex columns from it.
+``OnDemandSignals`` does the same for the signals s' themselves (staged search, gem.fitting.staged_fit). The terms
+y_v . ds'/dtheta are formed per (vertex, column) pair (gem.fitting.grid_search.dots).
 """
 import numpy as np
 import cupy as cp
 
-from gem.fitting.hpc_grid_fit import GridFit
+from gem.fitting.grid_search import dots
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
-from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 
 
 def take_columns(batches, cols):
@@ -43,7 +43,7 @@ class PrecomputedDerivatives:
         self.batches = dS_batches_list                        # per parameter: column-major batches over the grid
 
     def neighbour_terms(self, Y, columns):
-        return GridFit.accumulate_derivative_neighbour_terms(Y, self.batches, columns)
+        return dots(Y, self.signals, columns)
 
     def signals(self, cols):
         return [take_columns(b, cols) for b in self.batches]
@@ -59,18 +59,17 @@ class _OnDemand:
         """[s'] or [ds'/dtheta_k] at the signal columns ``cols``, each (T, len(cols)) on the default GPU."""
         cols = np.asarray(cols)
         segment = np.searchsorted(self.starts, cols, side="right") - 1
-        # The synthesis sizes its chunks from the free memory, which counts the pool's free blocks; inside a batch those
-        # are fragments of matrices just released (staged search: the Gaussian score matrix), so a chunk sized from
-        # them fails to allocate (coimbra24, 2026-11-08: 8.4 GB chunk, two OOM retries). Hand them back first.
-        gpu_utils.release_pool_on_all_devices()
+        # (the synthesis chunk is capped at CHUNK_BYTES, so it no longer needs the pool emptied before each call; doing
+        # so made every batch re-allocate its GPU memory from the driver)
         out = None
         for k in np.unique(segment):
             sel = np.flatnonzero(segment == k)
             model, space = self.segments[k]
             points = np.ascontiguousarray(space.multi_dim_points_cpu[cols[sel] - self.starts[k]])
-            synth = lambda wrt: SignalSynthesizer.compute_signals_batches(points, None, model, self.stimulus, wrt, cfg=self.cfg)  # noqa: E731
-            dS = [synth(wrt) for wrt in range(model.num_dimensions)] if derivatives else []
-            S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, synth(None), dS, release_inputs=True)
+            # the signal (needed to orthonormalize the derivatives) and every derivative in one pass over the chunks
+            wrts = [None] + (list(range(model.num_dimensions)) if derivatives else [])
+            S, *dS = SignalSynthesizer.compute_signals_batches(points, None, model, self.stimulus, cfg=self.cfg, outputs=wrts)
+            S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, S, dS, release_inputs=True)
             part = [take_columns(b, np.arange(len(sel))) for b in (dS_prime if derivatives else [S_prime])]
             with cp.cuda.Device(ggm.get_instance().default_gpu_id):
                 if out is None:
@@ -116,45 +115,33 @@ class HostCachedSignals:
             return cp.ascontiguousarray(cp.asarray(self.host[np.asarray(cols)]).T, dtype=cp.float64)
 
 
-def scores_at(Y, signals, columns, chunk=1 << 16):
-    """y_v . s' at the per-vertex signal columns ``columns`` (V, n; -1 -> -inf), (V, n) on the default GPU.
-
-    Each unique column is synthesized once (``signals(cols)`` -> (T, len(cols))), in chunks of ``chunk`` columns, so
-    no (V, unique columns) product is formed."""
-    columns = np.asarray(columns)
-    valid = columns >= 0
-    unique, inverse = np.unique(columns[valid], return_inverse=True)
-    rows, inverse = np.nonzero(valid)[0], inverse.ravel()
-    with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-        out = cp.full(columns.shape, -cp.inf)
-        flat = cp.asarray(np.flatnonzero(valid))
-        values = cp.empty(len(rows))
-        for start in range(0, len(unique), chunk):
-            sel = np.flatnonzero((inverse >= start) & (inverse < start + chunk))
-            if sel.size == 0:
-                continue
-            e = GridFit._fold_positive_infinity(Y.T @ signals(unique[start:start + chunk]))   # degenerate signal: loses
-            values[cp.asarray(sel)] = e[cp.asarray(rows[sel]), cp.asarray(inverse[sel] - start)]
-        out.ravel()[flat] = values
-    return out
-
-
 class OnDemandDerivatives(_OnDemand):
     def signals(self, cols):
         return self._synthesize(cols, derivatives=True)
 
     def neighbour_terms(self, Y, columns):
-        columns = np.asarray(columns)
-        valid = columns >= 0
-        unique, inverse = np.unique(columns[valid], return_inverse=True)
+        return dots(Y, self.signals, columns)
+
+
+class HostCachedDerivatives:
+    """The derivative signals ds'/dtheta of every grid column, synthesized once at setup and kept in host memory
+    (float64), so that the fine fit gathers its neighbours' columns instead of synthesizing them for every input
+    (config refine_fitting/@derivatives="host"; coimbra24 CSS, 2026-11-10: 20 s of an input's 39 s, 47 GB)."""
+
+    def __init__(self, source, chunk=1 << 19):
+        n = int(source.starts[-1])
+        self.host = None
+        for start in range(0, n, chunk):
+            parts = [cp.asnumpy(d.T) for d in source.signals(np.arange(start, min(start + chunk, n)))]   # (columns, T)
+            if self.host is None:
+                self.host = np.empty((len(parts), n, parts[0].shape[1]))
+            for k, part in enumerate(parts):
+                self.host[k, start:start + len(part)] = part
+
+    def signals(self, cols):
+        cols = np.asarray(cols)
         with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-            if unique.size == 0:
-                return cp.zeros((self.segments[0][0].num_dimensions,) + columns.shape, dtype=cp.float64)
-            dS = self.signals(unique)
-            out = cp.zeros((len(dS),) + columns.shape, dtype=cp.float64)
-            rows = cp.asarray(np.nonzero(valid)[0])
-            at = cp.asarray(inverse.ravel())
-            for k, d in enumerate(dS):
-                terms = Y.T @ d                                        # (V, len(unique))
-                out[k][cp.asarray(valid)] = terms[rows, at]
-        return out
+            return [cp.ascontiguousarray(cp.asarray(h[cols]).T) for h in self.host]
+
+    def neighbour_terms(self, Y, columns):
+        return dots(Y, self.signals, columns)

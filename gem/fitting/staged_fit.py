@@ -25,7 +25,11 @@ class StagedFit:
 
     def __init__(self, inner, seed_fit, prf_space, window):
         self.inner, self.seed, self.space, self.window = inner, seed_fit, prf_space, int(window)
-        self.num_signals = seed_fit.num_signals                      # the batch's largest matrix: the Gaussian search
+        # device memory per vertex of a batch: the seed's and the model's fine fit, and the candidate window's arrays
+        # (columns, scores, the two-amplitude terms: ~8 values per candidate)
+        extra = prf_space.extra_dimensions
+        window = (2 * self.window + 1) ** (prf_space.num_spatial_dimensions + 1) * int(np.prod([len(d) for d in extra[1:]]))
+        self.bytes_per_vertex = max(seed_fit.bytes_per_vertex, inner.bytes_per_vertex) + 8 * 8 * window
         self.neighbour_vectors, self.not_better, self.r2 = inner.neighbour_vectors, inner.not_better, inner.r2
         self._seeds, self._next = None, 0                           # Gaussian winners in batch order (vertex_order)
 

@@ -186,8 +186,8 @@ def test_an_empty_window_widens_to_the_nearest_valid_points():
     model_space.keep_points(~((np.abs(D[:, 0]) <= 2) & (np.abs(D[:, 1]) <= 2)))       # a 5 x 5 hole of positions
     seed_space = PRFSpace(model_space.points_xy, PRFSpace.make_extra_dimensions(np.linspace(0.5, 2, 4)))
     seed_space.convert_spatial_to_multidim()
-    fit = StagedFit(SimpleNamespace(neighbour_vectors=None, not_better=None, r2=None),
-                    SimpleNamespace(space=seed_space, num_signals=0), model_space, 1)
+    fit = StagedFit(SimpleNamespace(neighbour_vectors=None, not_better=None, r2=None, bytes_per_vertex=0),
+                    SimpleNamespace(space=seed_space, num_signals=0, bytes_per_vertex=0), model_space, 1)
     S = seed_space.multi_dim_points_cpu
     cols = fit.candidates(np.flatnonzero((S[:, 0] == 0) & (S[:, 1] == 0)))
     assert (cols >= 0).any(axis=1).all()

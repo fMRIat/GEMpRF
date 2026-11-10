@@ -14,6 +14,8 @@ What has to hold for the refinement to be unchanged:
 `test_grid_fit_helpers_match_dense_path` runs the real GridFit helpers and needs a CUDA GPU, so it
 skips without CuPy.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -240,8 +242,11 @@ def test_auto_sizing_shrinks_batches_when_memory_is_short(monkeypatch):
 
     monkeypatch.setattr(module.gpu_utils, "device_available_mem_bytes", lambda device_id: 2 * 1024 ** 3)
     monkeypatch.setattr(module.gpu_utils, "get_number_of_gpus", lambda: 4)
+    # the default GPU's id, without depending on an earlier test having created the GPU manager
+    monkeypatch.setattr(module.ggm, "get_instance", classmethod(lambda cls: SimpleNamespace(default_gpu_id=0)))
 
-    batch_size = GEMpRFAnalysis.get_y_batch_size(_Cfg("200"), total_y_signals, num_model_signals)
+    error_matrix_bytes = num_model_signals * 8 * (1 + 1 / 4)        # per vertex: the matrix over the grid, 4 GPUs
+    batch_size = GEMpRFAnalysis.get_y_batch_size(_Cfg("200"), total_y_signals, error_matrix_bytes)
     assert 1 <= batch_size < configured
 
 

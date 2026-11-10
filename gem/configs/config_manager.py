@@ -133,8 +133,10 @@ class ConfigurationWrapper:
         # is shortened along its direction before the worse-error test. 0 disables it (pre-0.3 behaviour).
         # Absent in older configs -> default 1 grid step (see gem/core/quadratic_refine.trust_region_clip).
         cls.refine_trust_region_steps = refine_fitting_node_params.get('trust_region_steps', 1.0)
-        # Derivative signals for the fine fit: "precomputed" for the whole grid at setup (GEM's original way) or
-        # "on_demand" per batch at the winners' neighbours only (gem.fitting.derivatives). Absent -> precomputed.
+        # Derivative signals for the fine fit: "precomputed" for the whole grid at setup on the GPUs (GEM's original way),
+        # "host" for the whole grid at setup in host memory (on_demand if they do not fit), "on_demand" per batch at the
+        # winners' neighbours only (gem.fitting.derivatives), or "none": the quadratic is fitted to the neighbours'
+        # scores alone (as for a model without derivatives). Absent -> precomputed.
         cls.refine_derivatives = refine_fitting_node_params.get('derivatives', 'precomputed')
         # Staged search (gem.fitting.staged_fit) for the models that allow it: the Gaussian grid search first, then the
         # model's grid within +-window_steps grid steps of each vertex's winner. Absent -> off (the full grid search).
@@ -146,8 +148,8 @@ class ConfigurationWrapper:
             "host_cache": lambda v: {"true": "auto", "false": "off"}.get(v.lower(), v.lower())}))
         if cls.staged_search["host_cache"] not in ("auto", "float32", "off"):
             raise ValueError(f"staged_search/@host_cache must be auto, float32 or off, not {cls.staged_search['host_cache']!r}")
-        if cls.refine_derivatives not in ('precomputed', 'on_demand'):
-            raise ValueError(f"refine_fitting/@derivatives must be 'precomputed' or 'on_demand', not {cls.refine_derivatives!r}")
+        if cls.refine_derivatives not in ('precomputed', 'host', 'on_demand', 'none'):
+            raise ValueError(f"refine_fitting/@derivatives must be 'precomputed', 'host', 'on_demand' or 'none', not {cls.refine_derivatives!r}")
      
         # Optional analysis params
         opt_node = cls.search_space.get("optional_analysis_params", {})

@@ -28,6 +28,10 @@ from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 
 DEBUG = False
 
+#: model curves (and their timecourses) synthesized per chunk, at most
+CHUNK_BYTES = 2 * 1024 ** 3
+
+
 class SignalSynthesizer:
     # CUDA allows at most 65535 blocks along the y dimension of a grid. The kernels stride over
     # blockIdx.y, so a chunk with more curves than this is covered in several passes.
@@ -68,7 +72,8 @@ class SignalSynthesizer:
         # one curve for each point
         num_model_curves = len(multi_dim_points_gpu)
         # these are just the model curves (e.g. gaussian, DoG etc.)
-        result_model_curves_gpu = cp.zeros((num_model_curves * stimulus_height * stimulus_width), dtype=cp.float64)
+        # every element is written by the kernel (threads over pixels, a grid-stride over curves): no memset
+        result_model_curves_gpu = cp.empty((num_model_curves * stimulus_height * stimulus_width), dtype=cp.float64)
 
         # we may have more than 3 dimensions, we need to flatten out data, each cuda thread responsible to compute a model curve for a single point
         # sample points data [(0, 0, 1, 2), (-9, -9, 8, 5).....]
@@ -204,7 +209,13 @@ class SignalSynthesizer:
 
 
     @classmethod
-    def compute_signals_batches(cls, prf_multi_dim_points_cpu : np.ndarray, points_indices_mask : np.ndarray,  prf_model : PRFModel, stimulus : Stimulus, derivative_wrt=None, orthonormalized_model_signals : cp.ndarray = None, cfg = None):
+    def compute_signals_batches(cls, prf_multi_dim_points_cpu : np.ndarray, points_indices_mask : np.ndarray,  prf_model : PRFModel, stimulus : Stimulus, derivative_wrt=None, orthonormalized_model_signals : cp.ndarray = None, cfg = None, outputs=None):
+        """Model signals (``derivative_wrt`` None) or their derivative w.r.t. parameter ``derivative_wrt``, as row-major
+        batches (one per GPU). ``outputs``: a list of such ``derivative_wrt`` values computed in one pass over the
+        chunks -- the chunking, the points and, for a model nonlinear before the HRF, the Gaussians' drives are shared
+        -- returning one list of batches per output."""
+        single = outputs is None
+        outputs = [derivative_wrt] if single else list(outputs)
         # results batches
         result_batches = [] 
 
@@ -244,11 +255,8 @@ class SignalSynthesizer:
         per_signal_and_model_curve_required_mem_gb = ((single_timecourse_length * (4 * num_gaussians if nonlinear else 1) + model_curve_length * (2 if nonlinear else 1)) * 8) / (1024 ** 3) # 8 bytes per float64
         pixel_area = stimulus.pixel_area if nonlinear else None
         
-        # derivative_wrt: None -> the model curves, k -> the derivative w.r.t. the model's k-th parameter
-        if derivative_wrt is None or nonlinear:
-            cuda_kernel = prf_model.model_curves_kernel
-        else:
-            cuda_kernel = prf_model.derivatives_kernels_list[int(derivative_wrt)]
+        # an output: None -> the model curves, k -> the derivative w.r.t. the model's k-th parameter
+        kernel_of = lambda wrt: prf_model.model_curves_kernel if wrt is None or nonlinear else prf_model.derivatives_kernels_list[int(wrt)]  # noqa: E731
 
         available_gpus, num_gpus = SignalSynthesizer.get_available_gpus(total_signals, cfg)
 
@@ -262,7 +270,8 @@ class SignalSynthesizer:
             with cp.cuda.Device(selected_gpu_id):  
                 # get stimulus data on the selected GPU
                 stimulus_data, stimulus_x_range, stimulus_y_range = SignalSynthesizer.get_stimulus_data_on_selected_gpu(stimulus = stimulus, selected_device_id = selected_gpu_id, neural = nonlinear)                    
-                signal_rowmajor_batch_current_gpu = cp.zeros((min(per_gpu_assigned_batch_size, total_signals - num_signals_computed), output_timecourse_length), dtype=cp.float64)
+                rows_on_gpu = min(per_gpu_assigned_batch_size, total_signals - num_signals_computed)
+                batches_current_gpu = [cp.zeros((rows_on_gpu, output_timecourse_length), dtype=cp.float64) for _ in outputs]
                                             
                 available_bytes = gpu_utils.device_available_mem_bytes(device_id=selected_gpu_id)                                
                 possible_batch_size = int((available_bytes / (1024 ** 3)) / (per_signal_and_model_curve_required_mem_gb * 1.2)) # additional "1.2" because, we will also be needing memory for the signal timecourses so, better be safe !!!
@@ -272,6 +281,11 @@ class SignalSynthesizer:
 
                 selected_gpu_possible_signals_chunk_size = per_gpu_assigned_batch_size if per_gpu_assigned_batch_size <= possible_batch_size else possible_batch_size
                 selected_gpu_possible_signals_chunk_size = min(15000, selected_gpu_possible_signals_chunk_size) # Dirty fix, to avoid illegal memory access error, if the selected_gpu_possible_signals_chunk_size is too large
+                # and at most CHUNK_BYTES of model curves: sized from the free memory alone, a 15000-curve chunk (10.87 GB at
+                # 301^2 pixels) was allocated next to a fit's own arrays and failed (coimbra24 DN, 2026-11-10: three OOM
+                # retries per input); a smaller chunk only means more GEMMs of the same shape class
+                selected_gpu_possible_signals_chunk_size = min(selected_gpu_possible_signals_chunk_size,
+                                                               max(1, int(CHUNK_BYTES / (per_signal_and_model_curve_required_mem_gb * 1024 ** 3))))
                 if selected_gpu_possible_signals_chunk_size < 1 and num_gpus == 1:
                     # NOTE: the single-GPU fallback relies on unified memory, so it does not fail --
                     # it silently drops to one kernel launch per signal, which for a dense grid means
@@ -305,39 +319,41 @@ class SignalSynthesizer:
                         cuda_kernel=kernel,
                         multi_dim_points_gpu=cp.asarray(points),
                         num_dimension=prf_model.kernel_num_dimensions)
-                    if not nonlinear:
-                        chunk_signal_rowmajor_batch_gpu = summed(cuda_kernel, prf_model.kernel_points(chunk_points_cpu))
-                    else:
-                        # each Gaussian's drive u and, for a derivative, the Gaussian derivative its chain rule needs
-                        # (du_kernel: per Gaussian and parameter, x / y / sigma or None)
+                    if nonlinear:
+                        # each Gaussian's drive u (shared by all outputs) and, for a derivative, the Gaussian derivative
+                        # its chain rule needs (du_kernel: per Gaussian and parameter, x / y / sigma or None)
                         sets = prf_model.kernel_point_sets(chunk_points_cpu)
-                        us = [summed(cuda_kernel, points) for points in sets]
-                        dus = None if derivative_wrt is None else [
-                            None if kernel_idx is None else summed(prf_model.derivatives_kernels_list[kernel_idx], points)
-                            for points, kernel_idx in zip(sets, (k[int(derivative_wrt)] for k in prf_model.du_kernel))]
-                        neural = prf_model.neural_response(us, dus, cp.asarray(chunk_points_cpu), derivative_wrt, pixel_area)
-                        chunk_signal_rowmajor_batch_gpu = SignalSynthesizer.hrf_convolve(neural, stimulus.hrf_curve)
-                        del us, dus, neural
-                    
-                    # the signal is complete at this point: downsample the finished timecourses
-                    if downsampled_frame_indices is not None:
-                        chunk_signal_rowmajor_batch_gpu = chunk_signal_rowmajor_batch_gpu[:, downsampled_frame_indices] # plt.plot(cp.asnumpy(signal_rowmajor_batch_current_gpu[0])[0, :])
+                        us = [summed(prf_model.model_curves_kernel, points) for points in sets]
+                        params_gpu = cp.asarray(chunk_points_cpu)
+                    for out_idx, wrt in enumerate(outputs):
+                        if not nonlinear:
+                            chunk_signal_rowmajor_batch_gpu = summed(kernel_of(wrt), prf_model.kernel_points(chunk_points_cpu))
+                        else:
+                            dus = None if wrt is None else [
+                                None if kernel_idx is None else summed(prf_model.derivatives_kernels_list[kernel_idx], points)
+                                for points, kernel_idx in zip(sets, (k[int(wrt)] for k in prf_model.du_kernel))]
+                            neural = prf_model.neural_response(us, dus, params_gpu, wrt, pixel_area)
+                            chunk_signal_rowmajor_batch_gpu = SignalSynthesizer.hrf_convolve(neural, stimulus.hrf_curve)
+                            del dus, neural
 
-                    # update to batch
-                    try:
-                        signal_rowmajor_batch_current_gpu[signals_in_chunk_indices, :] = chunk_signal_rowmajor_batch_gpu
-                    except Exception as e:
-                        print(f"{str(e)}.\nTry to reduce chunk size per GPU or contact the author siddharth.mittal@meduniwien.ac.at")
-                        raise e
+                        # the signal is complete at this point: downsample the finished timecourses
+                        if downsampled_frame_indices is not None:
+                            chunk_signal_rowmajor_batch_gpu = chunk_signal_rowmajor_batch_gpu[:, downsampled_frame_indices]
+                        batches_current_gpu[out_idx][signals_in_chunk_indices, :] = chunk_signal_rowmajor_batch_gpu
 
-                    # the full-resolution chunk is the transient this whole loop is sized around;
-                    # drop it before the next one is allocated
-                    del chunk_signal_rowmajor_batch_gpu
+                        # the full-resolution chunk is the transient this whole loop is sized around;
+                        # drop it before the next one is allocated
+                        del chunk_signal_rowmajor_batch_gpu
+                    if nonlinear:
+                        del us, params_gpu
 
-                result_batches.append(signal_rowmajor_batch_current_gpu)
-                num_signals_computed += len(signal_rowmajor_batch_current_gpu)
+                for out_idx, batch in enumerate(batches_current_gpu):
+                    if len(result_batches) <= out_idx:
+                        result_batches.append([])
+                    result_batches[out_idx].append(batch)
+                num_signals_computed += rows_on_gpu
 
-        return result_batches
+        return result_batches[0] if single else result_batches
 
     @classmethod
     def orthonormalize_modelled_signals(cls, O_gpu : cp.ndarray, model_signals_rm_batches : List[cp.ndarray], dS_dtheta_rm_batches_list : List[List[cp.ndarray]], release_inputs : bool = False) -> cp.ndarray:

@@ -74,3 +74,23 @@ def test_written_to_hdf5_parameters_group(tmp_path):
     with h5py.File(path, "r") as f:
         assert np.allclose(f["parameters/stimulus_coverage"][()], [0.25, 1.0])
         assert np.allclose(f["parameters/Centerx0"][()], [1.0, 0.0])
+
+
+def test_coverage_on_the_gpu_is_the_host_coverage():
+    """The grid cut computes the coverage of every grid point on the GPU (GEMpRFAnalysis.compute_stimulus_coverage);
+    it must equal the host computation up to rounding, so the cut keeps the same points (a point exactly at the
+    threshold aside). GPU."""
+    import pytest
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception as exc:
+        pytest.skip(f"no usable GPU: {exc}")
+    x, y = np.linspace(-20.7, 20.7, 301), np.linspace(-20.7, 20.7, 301)
+    yy, xx = np.meshgrid(y, x, indexing="ij")
+    mask = xx ** 2 + yy ** 2 < 81
+    rng = np.random.default_rng(1)
+    params = np.c_[rng.uniform(-20, 20, (20000, 2)), rng.uniform(0.2, 8, 20000)]
+    host = stimulus_coverage(params, x, y, mask)
+    gpu = cp.asnumpy(stimulus_coverage(cp.asarray(params), cp.asarray(x), cp.asarray(y), cp.asarray(mask), chunk=4096))
+    np.testing.assert_allclose(gpu, host, rtol=1e-12, atol=1e-14)
