@@ -56,12 +56,11 @@ class PRFSpace:
         self.num_spatial_dimensions = points_xy.shape[1] # i.e. the dimensions of XY plane i.e. 2
         # self.__multi_dim_points_arr_cpu = []
         self.__all_multi_dim_points_arr_cpu = None # these are possible multi-dimensional points WITHOUT validation
-        self.__multi_dim_points_arr_gpu = None
 
         # NOTE: Validation of multi-dimensional points. None until keep_validated_sampling_points() is
         # called, which means every grid point is valid.
         self.__validated_multidim_indices = None
-        self._neighbour_lookup = None  # built by neighbour_columns() on first use
+        self._reset_derived()
 
         self.__grid_steps = None  # cached per-dimension grid spacing (see get_grid_steps)
 
@@ -83,10 +82,10 @@ class PRFSpace:
         Returns:
             numpy.ndarray: The multi-dimensional points array.
         """
-        if self.__validated_multidim_indices is None:
-            return self.__all_multi_dim_points_arr_cpu
-
-        return self.__all_multi_dim_points_arr_cpu[self.__validated_multidim_indices]
+        if self._points_cpu is None:
+            self._points_cpu = (self.__all_multi_dim_points_arr_cpu if self.__validated_multidim_indices is None
+                                else self.__all_multi_dim_points_arr_cpu[self.__validated_multidim_indices])
+        return self._points_cpu
     
     @property
     def multi_dim_points_gpu(self)->cp.ndarray:
@@ -96,13 +95,24 @@ class PRFSpace:
         Returns:
             cupy.ndarray: The multi-dimensional points array.
         """
-        if self.__multi_dim_points_arr_gpu is None:
-            self.__multi_dim_points_arr_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(self.__all_multi_dim_points_arr_cpu,))
+        if self._points_gpu is None:
+            self._points_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(self.multi_dim_points_cpu,))
+        return self._points_gpu
 
-        if self.__validated_multidim_indices is None:
-            return self.__multi_dim_points_arr_gpu
+    def _reset_derived(self):
+        """Forget what is derived from the grid and its validation; rebuilt on first use. The validated points used to
+        be gathered from the full grid on every access, several times per Y-batch: 268 MB per access for CSS on
+        coimbra24's grid (2026-11-10: 30 s per input), 3.5 GB for DN."""
+        self._points_cpu = self._points_gpu = self._full_to_validated = None
+        self._neighbour_lookup = None
 
-        return self.__multi_dim_points_arr_gpu[self.__validated_multidim_indices]    
+    @property
+    def full_to_validated(self) -> np.ndarray:
+        """Validated-grid column of every full-grid point (-1: not validated)."""
+        if self._full_to_validated is None:
+            self._full_to_validated = np.full(len(self.__all_multi_dim_points_arr_cpu), -1, dtype=np.int64)
+            self._full_to_validated[self.validated_full_indices] = np.arange(len(self.validated_full_indices))
+        return self._full_to_validated
     
     def get_grid_steps(self)->np.ndarray:
         """
@@ -160,6 +170,7 @@ class PRFSpace:
         points[:, :self.num_spatial_dimensions] = np.repeat(np.asarray(self.points_xy, dtype=np.float64), len(extra), axis=0)
         points[:, self.num_spatial_dimensions:] = np.tile(extra, (len(self.points_xy), 1))
         self.__all_multi_dim_points_arr_cpu = points
+        self._reset_derived()
         return self.__all_multi_dim_points_arr_cpu
 
     def neighbour_columns(self, winners, num_neighbors: int = None) -> np.ndarray:
@@ -183,11 +194,7 @@ class PRFSpace:
             num_neighbors = 3 ** self.num_spatial_dimensions    # 3 x 3 block in 2-D, 3 positions in 1-D
         if getattr(self, "_neighbour_lookup", None) is None or self._neighbour_lookup[0] != num_neighbors:
             _, xy_nn, _ = self.kdtree.query(self.points_xy, k=num_neighbors)
-            num_all = len(self.__all_multi_dim_points_arr_cpu)
-            validated = (np.arange(num_all) if self.__validated_multidim_indices is None
-                         else np.asarray(self.__validated_multidim_indices, dtype=np.int64))
-            full_to_validated = np.full(num_all, -1, dtype=np.int64)
-            full_to_validated[validated] = np.arange(len(validated))
+            validated, full_to_validated = self.validated_full_indices.astype(np.int64), self.full_to_validated
             shape_extra = tuple(len(dim) for dim in self.extra_dimensions)
             offsets = np.array(list(itertools.product((-1, 0, 1), repeat=len(shape_extra))), dtype=np.int64)
             self._neighbour_lookup = (num_neighbors, np.asarray(xy_nn, dtype=np.int64).reshape(len(self.points_xy), -1),
@@ -243,9 +250,7 @@ class PRFSpace:
         extra = np.ravel_multi_index((*(idx[:, :, None, j] for j in range(k)), *(r[None, None, :] for r in rest.T)), shape_extra)
         per_xy = int(np.prod(shape_extra))
         full = rows[:, :, None, None] * per_xy + extra[:, None, :, :]                             # (V, O, A, R)
-        validated = self.validated_full_indices
-        full_to_validated = np.full(len(self.__all_multi_dim_points_arr_cpu), -1, dtype=np.int64)
-        full_to_validated[validated] = np.arange(len(validated))
+        full_to_validated = self.full_to_validated
         ok = (rows >= 0)[:, :, None, None] & first_ok[:, None, :, None]
         columns = np.where(ok, full_to_validated[np.where(ok, full, 0)], -1)
         return columns.reshape(len(rows), -1)
@@ -261,7 +266,7 @@ class PRFSpace:
     def keep_points(self, mask) -> None:
         """Keep only the grid points where ``mask`` (one bool per point of multi_dim_points_cpu) is True."""
         self.__validated_multidim_indices = self.validated_full_indices[np.asarray(mask, dtype=bool)]
-        self._neighbour_lookup = None
+        self._reset_derived()
 
     def keep_validated_sampling_points(self, validation_function: Callable)->None:
         """
@@ -276,6 +281,6 @@ class PRFSpace:
         """
         #self.__multi_dim_points_arr_cpu = validation_function(self.__multi_dim_points_arr_cpu) # update the computed multi-dimensional points array
         self.__validated_multidim_indices = validation_function(self.__all_multi_dim_points_arr_cpu) # update the computed multi-dimensional points array
-        self._neighbour_lookup = None  # neighbour_columns() maps into the validated grid: rebuild after validation
+        self._reset_derived()  # everything derived maps into the validated grid: rebuild after validation
 
         return self.__validated_multidim_indices
