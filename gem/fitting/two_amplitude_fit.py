@@ -89,9 +89,9 @@ class TwoAmplitudeFit:
         return self.space.multi_dim_points_cpu[winners]
 
     def _signals(self, cols):
-        return take_columns(self.S, cols) if self.S is not None else self.source.signals(cols)
+        return take_columns(self.S, cols) if self.S is not None else self.source.exact.signals(cols)
 
-    def _pair_terms_at(self, Y, columns, chunk=1 << 15):
+    def _pair_terms_at(self, Y, columns, source, chunk=1 << 15):
         """p_1, p_2 (y . s' of each regressor) and r = s'_1 . s'_2 at the per-vertex grid columns ``columns`` (V, n),
         from the on-demand source (each unique grid point synthesized once; invalid columns: p = -inf, r = 0)."""
         valid = columns >= 0
@@ -104,7 +104,7 @@ class TwoAmplitudeFit:
             sel = np.flatnonzero((inverse >= start) & (inverse < start + chunk))
             if sel.size == 0:
                 continue
-            S1, S2 = (self.source.signals(c[unique[start:start + chunk]]) for c in self.cols)
+            S1, S2 = (source.signals(c[unique[start:start + chunk]]) for c in self.cols)
             at, sub = cp.asarray(rows[sel]), cp.asarray(inverse[sel] - start)
             for k, S in enumerate((S1, S2)):
                 p[k].ravel()[flat[cp.asarray(sel)]] = GridFit._fold_positive_infinity(Y.T @ S)[at, sub]
@@ -113,7 +113,7 @@ class TwoAmplitudeFit:
 
     def candidate_scores(self, Y, columns):
         """Score (V, n) at the per-vertex grid columns ``columns`` (-1 -> -inf), from the on-demand source."""
-        p_1, p_2, r = self._pair_terms_at(Y, np.asarray(columns))
+        p_1, p_2, r = self._pair_terms_at(Y, np.asarray(columns), self.source)
         e = two_amplitudes.score(p_1, p_2, r, second_sign=self.model.second_sign, xp=cp)[0]
         return cp.where(cp.asarray(np.asarray(columns) >= 0) & cp.isfinite(e), e, -cp.inf)
 
@@ -129,7 +129,7 @@ class TwoAmplitudeFit:
             p = [P[rows, cp.asarray(s)] for s in sig]
             r_at = self.r[cp.asarray(c0)] if self.derivatives is None else None
         else:
-            p_1, p_2, r_at = self._pair_terms_at(Y, np.where(valid, columns, -1))
+            p_1, p_2, r_at = self._pair_terms_at(Y, np.where(valid, columns, -1), self.source.exact)
             p = [p_1, p_2]
         if self.derivatives is None:
             e = two_amplitudes.score(p[0], p[1], r_at, second_sign=self.model.second_sign, xp=cp)[0]

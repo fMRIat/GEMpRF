@@ -103,7 +103,7 @@ def write_nifti(path, data, tr):
 
 
 def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
-                 min_coverage=None, derivatives=None, staged=None):
+                 min_coverage=None, derivatives=None, staged=None, host_cache="auto"):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
@@ -117,6 +117,7 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     if staged is not None:                                         # staged search with this window (grid steps)
         root.find(".//staged_search").set("enable", "True")
         root.find(".//staged_search").set("window_steps", str(staged))
+        root.find(".//staged_search").set("host_cache", str(host_cache))
     root.find(".//input_datasrc/BIDS").set("enable", "False")
 
     rows, cols = stim.frames.shape[:2]
@@ -237,6 +238,8 @@ def main(argv=None):
                     help="derivative signals for the fine fit; default: config template (precomputed)")
     ap.add_argument("--staged", type=int, default=None,
                     help="staged search with this window in grid steps (models that allow it); default: full grid search")
+    ap.add_argument("--host-cache", default="auto", choices=["auto", "float32", "off"],
+                    help="staged search: the model's signals cached in host memory (off: synthesized per batch)")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
     args = ap.parse_args(argv)
 
@@ -276,7 +279,7 @@ def main(argv=None):
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
                            trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives,
-                           staged=args.staged)
+                           staged=args.staged, host_cache=args.host_cache)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

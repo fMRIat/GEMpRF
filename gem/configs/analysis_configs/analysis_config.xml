@@ -9,7 +9,7 @@
   <!-- Path information -->
   <path_to_append>.../</path_to_append>
   <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1" derivatives="precomputed"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off. derivatives: "precomputed" (derivative signals of the whole grid at setup) or "on_demand" (per batch, only where the fine fit reads them) -->
-  <staged_search enable="False" window_steps="3"/> <!-- css, dn, elliptical_gaussian: grid search with a Gaussian first, then the model's grid only within window_steps grid steps of each vertex's Gaussian winner (x, y, size; every value of the other axes). Needed where the model's full grid does not fit on the GPU -->
+  <staged_search enable="False" window_steps="3" host_cache="auto"/> <!-- css, dn, elliptical_gaussian: grid search with a Gaussian first, then the model's grid only within window_steps grid steps of each vertex's Gaussian winner (x, y, size; every value of the other axes). Needed where the model's full grid does not fit on the GPU. host_cache (auto, float32, off): the model's signals are synthesized once and kept in host memory if they take at most 3/4 of the available memory; auto stores float32 where float64 does not fit; otherwise they are synthesized per batch -->
 
   <!-- Stimulus data -->
   <stimulus comment="Only in Nifti format">

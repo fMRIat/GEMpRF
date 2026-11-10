@@ -33,7 +33,7 @@ from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
 from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
 from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
-from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals
+from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals, HostCachedSignals
 from gem.fitting.staged_fit import StagedFit
 from gem.analysis.prf_analysis import PRFAnalysis
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
@@ -59,6 +59,15 @@ from gem.utils.stimulus_timing import validate_stimulus_timing
 from gem.utils.phase_timer import PhaseTimer
 from gem.utils.gem_h5_file_handler import H5FileManager
 from gem.signals.hrf_generator import spm_hrf_compat
+
+def available_host_memory():
+    """Bytes of host memory available to a new allocation (Linux MemAvailable: free plus reclaimable cache)."""
+    try:
+        with open("/proc/meminfo") as f:
+            return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable:"))
+    except (OSError, StopIteration):
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+
 
 class GEMpRFAnalysis:
     # A refined fit is not trusted (and the vertex reverts to its coarse grid point) once it moves
@@ -280,10 +289,32 @@ class GEMpRFAnalysis:
         seed_space = PRFSpace(prf_space.points_xy, PRFSpace.make_extra_dimensions(np.asarray(prf_space.extra_dimensions[0])))
         seed_space.convert_spatial_to_multidim()
         seed_space.keep_validated_sampling_points(gaussian.get_validated_sampling_points_indices)
+        # The model's grid is cut by stimulus coverage; an uncut seed can win where the model has no point for many
+        # steps, and widening the window to reach one blew a batch's candidates up to 49^4 (coimbra24 2026-11-08,
+        # elliptical: 34.9 GB). Cut alike, the model keeps its point at the seed's (x, y, size): the isotropic ellipse,
+        # DN at any sigma_n, CSS at n = 1 if on its grid (test_staged_search); otherwise StagedFit still widens.
+        cls.cut_low_coverage_grid_points(cfg, seed_space, gaussian, stimulus)
         S, _ = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=seed_space, prf_model=gaussian, stimulus=stimulus,
                                                    cfg=cfg, derivatives=False)
         seed = OneAmplitudeFit(seed_space, gaussian, S, None, O_gpu, stimulus, cfg)
         source = OnDemandSignals(segments, O_gpu, stimulus, cfg)
+        # The model's signals in host memory if they take at most 3/4 of the available memory; "auto" stores float32
+        # where float64 does not fit (coimbra24 on 252 GB: elliptical 63 GB in float64, DN 267 GB -> 134 GB float32).
+        # Runs started at the same moment both see the memory free.
+        mode, available = cfg.staged_search.get("host_cache", "auto"), available_host_memory()
+        values = int(source.starts[-1]) * O_gpu.shape[0]
+        dtypes = {"auto": (np.float64, np.float32), "float32": (np.float32,), "off": ()}[mode]
+        dtype = next((d for d in dtypes if values * np.dtype(d).itemsize <= 0.75 * available), None)
+        if dtype is not None:
+            t0 = time.time()
+            source = HostCachedSignals(source, dtype=dtype)
+            Logger.print_green_message(f"Staged search: {int(source.host.shape[0])} model signals cached in host memory "
+                                       f"({np.dtype(dtype).name}, {source.host.nbytes / 1e9:.1f} GB, {time.time() - t0:.0f} s)",
+                                       print_file_name=False)
+        else:
+            Logger.print_green_message(f"Staged search: model signals synthesized per batch (host cache {mode}: "
+                                       f"{values * 4 / 1e9:.1f} GB in float32, {available / 1e9:.1f} GB available)",
+                                       print_file_name=False)
         derivatives = OnDemandDerivatives(segments, O_gpu, stimulus, cfg) if with_derivatives else None
         if prf_model.linear_amplitudes == 1:
             inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, O_gpu, stimulus, cfg, source=source)
@@ -621,6 +652,11 @@ class GEMpRFAnalysis:
         Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
         total_y_signals = Y_signals_cpu.shape[1]
         batch_size = cls.get_y_batch_size(cfg, total_y_signals, fit.num_signals, override=batch_size_override)
+        # A fit may batch the vertices in another order (staged search: vertices with nearby Gaussian winners together,
+        # so a batch shares its candidates); the results are put back into the file's order below.
+        order = fit.vertex_order(Y_signals_cpu, batch_size) if hasattr(fit, "vertex_order") else None
+        if order is not None:
+            Y_signals_cpu = Y_signals_cpu[:, order]
         for start in range(0, total_y_signals, batch_size):
             Y = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(Y_signals_cpu[:, start:start + batch_size],))
             with timer.phase("grid search"):
@@ -664,13 +700,22 @@ class GEMpRFAnalysis:
             extra_parts.append(extras)
             del winners, Y
 
-        params = np.concatenate(params_parts)
+        params, r2 = np.concatenate(params_parts), np.concatenate(r2_parts)
+        fit_extras = {name: np.concatenate([e[name] for e in extra_parts]) for name in extra_parts[0]}
         records = cls._finalize_fallback_records(*fb_parts, num_params=int(np.asarray(grid_steps).shape[0]),
                                                  param_columns=prf_model.fit_columns)
+        if order is not None:                                   # back into the file's vertex order
+            inverse = np.argsort(order)
+            params, r2 = params[inverse], r2[inverse]
+            fit_extras = {name: values[inverse] for name, values in fit_extras.items()}
+            index = order[records["vertex_index"]]
+            by_index = np.argsort(index, kind="stable")
+            records.update(vertex_index=index[by_index].astype(np.int32), reason=records["reason"][by_index],
+                           refined_params=records["refined_params"][by_index])
         output = prf_model.to_output(params)
         extra_outputs = {name: output[:, col] for col, name in enumerate(prf_model.output_columns) if col >= 3}
-        extra_outputs.update({name: np.concatenate([e[name] for e in extra_parts]) for name in extra_parts[0]})
-        return params, np.concatenate(r2_parts), stats, records, extra_outputs
+        extra_outputs.update(fit_extras)
+        return params, r2, stats, records, extra_outputs
 
     ##########################################################---------------------------------RUN---------------------------------################################################
     @classmethod

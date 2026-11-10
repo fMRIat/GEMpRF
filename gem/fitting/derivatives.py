@@ -81,8 +81,39 @@ class _OnDemand:
 
 
 class OnDemandSignals(_OnDemand):
+    @property
+    def exact(self):
+        """The source of float64 signals for the fine fit: this one (see HostCachedSignals)."""
+        return self
+
     def signals(self, cols):
         return self._synthesize(cols, derivatives=False)[0]
+
+
+class HostCachedSignals:
+    """The signals s' of every column of an on-demand source, synthesized once at setup and kept in host memory, so
+    that ``signals(cols)`` gathers them instead of synthesizing them again for every batch of every input.
+
+    On real data the staged windows of a hemisphere's vertices cover much of the model's grid: coimbra24's elliptical
+    run (2026-11-08) synthesized 28M candidates per input from a 45.5M-point grid, 829 s per input. Host memory, as the
+    model's full grid usually does not fit on the GPUs (there: 63 GB). ``dtype`` float32 halves the memory; the
+    signals are rounded to it and returned as float64. That is enough to pick the grid winner, not for the fine fit
+    on DN's flat score surface (GPU 2026-11-08: noise-free truths moved by up to 0.04 deg), so ``exact`` -- the
+    source the fine fit reads its neighbours from -- is then the per-batch synthesis."""
+
+    def __init__(self, source, dtype=np.float64, chunk=1 << 20):
+        n = int(source.starts[-1])
+        self.exact = self if np.dtype(dtype) == np.float64 else source
+        self.host = None
+        for start in range(0, n, chunk):
+            part = cp.asnumpy(source.signals(np.arange(start, min(start + chunk, n))).T)    # (columns, T)
+            if self.host is None:
+                self.host = np.empty((n, part.shape[1]), dtype=dtype)
+            self.host[start:start + len(part)] = part
+
+    def signals(self, cols):
+        with cp.cuda.Device(ggm.get_instance().default_gpu_id):
+            return cp.ascontiguousarray(cp.asarray(self.host[np.asarray(cols)]).T, dtype=cp.float64)
 
 
 def scores_at(Y, signals, columns, chunk=1 << 16):

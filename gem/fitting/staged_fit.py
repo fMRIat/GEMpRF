@@ -17,6 +17,8 @@ reproduces the full search).
 import numpy as np
 import cupy as cp
 
+from gem.utils.gem_gpu_manager import GemGpuManager as ggm
+
 
 class StagedFit:
     on_gpu = False                       # winners and grid points on the host
@@ -25,6 +27,22 @@ class StagedFit:
         self.inner, self.seed, self.space, self.window = inner, seed_fit, prf_space, int(window)
         self.num_signals = seed_fit.num_signals                      # the batch's largest matrix: the Gaussian search
         self.neighbour_vectors, self.not_better, self.r2 = inner.neighbour_vectors, inner.not_better, inner.r2
+        self._seeds, self._next = None, 0                           # Gaussian winners in batch order (vertex_order)
+
+    def vertex_order(self, Y_cpu, batch_size):
+        """Order to batch the vertices in: by their Gaussian winner, so that a batch holds vertices with overlapping
+        windows and synthesizes far fewer distinct candidates (coimbra24 2026-11-08, in file order: ~19 min per file
+        for CSS). Runs the Gaussian search for all vertices once and keeps the winners for grid_search."""
+        seeds = []
+        for start in range(0, Y_cpu.shape[1], batch_size):
+            Y = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(Y_cpu[:, start:start + batch_size],))
+            winners, state = self.seed.grid_search(Y)
+            seeds.append(cp.asnumpy(winners))
+            del state, Y
+        seeds = np.concatenate(seeds)
+        order = np.argsort(self.seed.space.validated_full_indices[seeds], kind="stable")
+        self._seeds, self._next = seeds[order], 0
+        return order
 
     def candidates(self, seed_winners):
         """(V, m) model grid columns within the window around each seed winner (-1 padded)."""
@@ -47,8 +65,12 @@ class StagedFit:
 
     def grid_search(self, Y):
         """Winning model grid point (V,) on the host, and (None, its score) as the fit's state."""
-        seed_winners, seed_state = self.seed.grid_search(Y)
-        del seed_state                                                # the Gaussian error matrix: not needed further
+        if self._seeds is not None and self._next + Y.shape[1] <= len(self._seeds):   # winners from vertex_order
+            seed_winners = self._seeds[self._next:self._next + Y.shape[1]]
+            self._next += Y.shape[1]
+        else:
+            seed_winners, seed_state = self.seed.grid_search(Y)
+            del seed_state                                            # the Gaussian error matrix: not needed further
         columns = self.candidates(cp.asnumpy(seed_winners))
         if not (columns >= 0).any(axis=1).all():
             raise ValueError("staged search: a vertex has no valid model grid point in its window; widen window_steps")

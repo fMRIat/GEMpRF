@@ -138,9 +138,14 @@ class ConfigurationWrapper:
         cls.refine_derivatives = refine_fitting_node_params.get('derivatives', 'precomputed')
         # Staged search (gem.fitting.staged_fit) for the models that allow it: the Gaussian grid search first, then the
         # model's grid within +-window_steps grid steps of each vertex's winner. Absent -> off (the full grid search).
-        cls.staged_search = {"enable": False, "window_steps": 3}
+        # host_cache: the model's signals in host memory (gem.fitting.derivatives.HostCachedSignals): "auto" (float64,
+        # float32 if only that fits; "true" too), "float32", or "off" ("false" too).
+        cls.staged_search = {"enable": False, "window_steps": 3, "host_cache": "auto"}
         cls.staged_search.update(cls.parse_attrs(cls.config_data.get("staged_search", {}), {
-            "enable": lambda v: v.lower() == "true", "window_steps": int}))
+            "enable": lambda v: v.lower() == "true", "window_steps": int,
+            "host_cache": lambda v: {"true": "auto", "false": "off"}.get(v.lower(), v.lower())}))
+        if cls.staged_search["host_cache"] not in ("auto", "float32", "off"):
+            raise ValueError(f"staged_search/@host_cache must be auto, float32 or off, not {cls.staged_search['host_cache']!r}")
         if cls.refine_derivatives not in ('precomputed', 'on_demand'):
             raise ValueError(f"refine_fitting/@derivatives must be 'precomputed' or 'on_demand', not {cls.refine_derivatives!r}")
      

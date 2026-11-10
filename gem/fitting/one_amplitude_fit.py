@@ -50,7 +50,7 @@ class OneAmplitudeFit:
     def neighbour_vectors(self, Y, state, columns):
         """[e, de/dtheta] (V, n, d + 1) at the neighbour columns; [e] (V, n, 1) for a model without derivatives."""
         e_neighbour = (GridFit.gather_neighbour_terms(state[0], columns) if state[0] is not None
-                       else scores_at(Y, self.source.signals, columns))
+                       else scores_at(Y, self.source.exact.signals, columns))
         de_neighbour = None if self.derivatives is None else self.derivatives.neighbour_terms(Y, columns)
         return GridFit.build_refine_input_vectors(e_neighbour, de_neighbour, self.on_gpu)
 

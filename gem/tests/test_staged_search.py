@@ -4,6 +4,7 @@ windows come to the full search on noisy data is the window study (`.claude/mult
 
     python -m pytest gem/tests/test_staged_search.py -q --basetemp=gem/tests/temp/pytest
 """
+import glob
 import os
 import shutil
 
@@ -48,7 +49,11 @@ def test_staged_search_config():
     try:
         fixtures.main([out, "--model", "elliptical_gaussian", "--suite", "quick", "--only", "on_grid", "--staged", "3"])
         cfg.load_configuration(run_type=None, config_filepath=os.path.join(out, "config.xml"))
-        assert cfg.staged_search == {"enable": True, "window_steps": 3}
+        assert cfg.staged_search == {"enable": True, "window_steps": 3, "host_cache": "auto"}
+        for mode in ("float32", "off"):
+            fixtures.main([out, "--model", "elliptical_gaussian", "--suite", "quick", "--only", "on_grid", "--staged", "3", "--host-cache", mode])
+            cfg.load_configuration(run_type=None, config_filepath=os.path.join(out, "config.xml"))
+            assert cfg.staged_search["host_cache"] == mode
         fixtures.main([out, "--model", "elliptical_gaussian", "--suite", "quick", "--only", "on_grid"])
         cfg.load_configuration(run_type=None, config_filepath=os.path.join(out, "config.xml"))
         assert cfg.staged_search["enable"] is False
@@ -84,6 +89,90 @@ def test_window_of_two_steps_finds_on_grid_truths(model, refine):
     # off there), so staged search misses some edge truths that the full search finds (GPU 2026-11-08, window 2:
     # elliptical 11/50, CSS 16/50, DN 38/50). Reported, not asserted: the window study measures it.
     print(f"{model} edge, within half a step: {m['edge']['within_half_step']:.2f}")
+
+
+@pytest.mark.parametrize("model", ["elliptical_gaussian", "dn"])
+def test_host_cache_gives_the_estimates_of_per_batch_synthesis(model):
+    """The cached signals are the per-batch ones, synthesized once (HostCachedSignals). In float64 the estimates agree
+    up to the rounding of the synthesis GEMMs over different column groupings (GPU 2026-11-08: bit-identical). In
+    float32 only the grid winner is picked from the rounded signals; the fine fit reads float64 ones (fine fit on float32
+    signals: DN noise-free truths moved by up to 0.04 deg). A near-tie can still flip the winner along DN's poorly
+    determined normalization axes (GPU 2026-11-08: 1 of 100 vertices in two datasets, sigma_n or the gain one grid
+    step apart, R^2 within 2.1e-6, x, y, size identical): x, y, size are asserted exact, R^2 to 1e-5, the rest
+    printed. One- and two-amplitude fits (DN: two segments)."""
+    from sim.evaluate import read_estimates
+
+    runs = {}
+    for mode in ("auto", "float32", "off"):
+        out = _run(os.path.join(HERE, "temp", f"staged_{model}_cache-{mode}"), model,
+                   ["--staged", "2", "--only", "on_grid", "--host-cache", mode])
+        runs[mode] = {os.path.basename(f): read_estimates(f) for f in sorted(glob.glob(os.path.join(out, "results", "*_estimates.h5")))}
+    assert runs["auto"].keys() == runs["off"].keys() == runs["float32"].keys() and runs["off"]
+    exact, worst = ("Centerx0", "Centery0", "sigmaMajor", "sigmaMinor"), {}
+    for mode in ("auto", "float32"):
+        for name, cached in runs[mode].items():
+            for key in sorted(set(cached) & set(runs["off"][name]) - {"_fallback_legend", "_duration_sec"}):
+                a, b = (np.asarray(r[name][key], dtype=float) for r in (runs[mode], runs["off"]))
+                if a.shape != b.shape:                                   # e.g. a near-tie changed which vertices revert
+                    worst[mode, name, key] = (np.inf, max(a.size, b.size), max(a.size, b.size))
+                    continue
+                d = np.abs(a - b)
+                worst[mode, name, key] = (float(np.nanmax(d)) if d.size else 0.0, int(np.count_nonzero(d > 1e-6)), d.size)
+    for (mode, name, key), (dmax, n_over, n) in sorted(worst.items()):
+        if dmax > 0:
+            print(f"{model} {mode:7s} {name[:-len('_estimates.h5')]:55s} {key:18s} max |diff| {dmax:.2e}, {n_over}/{n} over 1e-6")
+    for (mode, _, key), (dmax, _, _) in worst.items():
+        if mode == "auto" or key in exact:
+            assert dmax <= 1e-6, (mode, key, dmax)
+        elif key == "R2":
+            assert dmax <= 1e-5, (mode, key, dmax)
+
+
+@pytest.mark.parametrize("name", ["elliptical_gaussian", "css", "dn"])
+def test_a_coverage_cut_seed_always_has_a_model_point_at_its_own_position_and_size(name):
+    """build_staged_fit cuts the Gaussian seed grid by stimulus coverage like the model's grid, so the model keeps a
+    point at every seed's (x, y, size): window 0 is never empty. Without the cut it is (coimbra24 2026-11-08: seeds
+    below the bars widened an elliptical batch's window to 24 steps, 49^4 candidates per vertex, 34.9 GB)."""
+    from types import SimpleNamespace
+    from gem.model.prf_css_model import PRFCSSModel
+    from gem.model.prf_dn_model import PRFDNModel
+    from gem.model.prf_elliptical_model import PRFEllipticalModel
+    from gem.model.prf_gaussian_model import PRFGaussianModel
+    from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
+
+    c = np.linspace(-10, 10, 81)                                  # a bar stimulus that leaves top and bottom empty
+    yy = np.meshgrid(c, c, indexing="ij")[0]
+    stimulus = SimpleNamespace(resampled_data=np.repeat((np.abs(yy) <= 4)[:, :, None], 3, axis=2).astype(float),
+                               x_range_cpu=c, y_range_cpu=c)
+    cfg = SimpleNamespace(default_spatial_grid={"min_coverage": 0.1},
+                          default_sigmas={"min_sigma": 0.2, "max_sigma": 5, "num_sigmas": 8},
+                          default_ellipticities={"num_ellipticities": 5, "max_aspect_ratio": 3},
+                          default_exponents={"min_exponent": 0.05, "max_exponent": 1, "num_exponents": 5},
+                          default_surround_sigmas={"min_sigma": 1, "max_sigma": 30, "num_sigmas": 6},
+                          default_normalization_gains={"min_gain": 5, "max_gain": 2000, "num_gains": 4})
+    model = object.__new__({"elliptical_gaussian": PRFEllipticalModel, "css": PRFCSSModel, "dn": PRFDNModel}[name])
+    model.__dict__.update(_radius=10.0, _max_eps=float(np.log(3)), _fixed_log_n=None)    # __init__ compiles CUDA
+    gaussian = object.__new__(PRFGaussianModel)
+    gaussian._PRFGaussianModel__visual_field_radius = 10.0
+
+    xx = np.linspace(-10, 10, 41)
+    xy = np.column_stack([m.ravel() for m in np.meshgrid(xx, xx)])
+    model_space = PRFSpace(xy, model.grid_axes(cfg))
+    model_space.convert_spatial_to_multidim()
+    model_space.keep_validated_sampling_points(model.get_validated_sampling_points_indices)
+    GEMpRFAnalysis.cut_low_coverage_grid_points(cfg, model_space, model, stimulus)
+
+    def empty_windows(cut):
+        seed = PRFSpace(xy, PRFSpace.make_extra_dimensions(np.asarray(model_space.extra_dimensions[0])))
+        seed.convert_spatial_to_multidim()
+        seed.keep_validated_sampling_points(gaussian.get_validated_sampling_points_indices)
+        if cut:
+            GEMpRFAnalysis.cut_low_coverage_grid_points(cfg, seed, gaussian, stimulus)
+        xy_rows, size_idx = np.divmod(seed.validated_full_indices, len(seed.extra_dimensions[0]))
+        return int((~(model_space.window_columns(xy_rows, size_idx, 0) >= 0).any(axis=1)).sum())
+
+    assert empty_windows(cut=False) > 0
+    assert empty_windows(cut=True) == 0
 
 
 def test_an_empty_window_widens_to_the_nearest_valid_points():
