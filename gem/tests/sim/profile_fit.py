@@ -155,12 +155,13 @@ def instrument():
     for cls in (one_amplitude_fit.OneAmplitudeFit, two_amplitude_fit.TwoAmplitudeFit):
         for name in ("grid_search", "candidate_scores", "neighbour_vectors", "not_better", "r2"):
             wrap(cls, name, f"{cls.__name__}.{name}")
-    wrap(two_amplitude_fit.TwoAmplitudeFit, "_pair_terms_at", items=lambda a, k: int((np.asarray(a[2]) >= 0).sum()))
+    valid = lambda a, k: int((a[2] >= 0).sum())                                      # noqa: E731  (columns: host or GPU)
+    wrap(two_amplitude_fit.TwoAmplitudeFit, "_pair_terms_at", items=valid)
     wrap(two_amplitude_fit.TwoAmplitudeFit, "_unit_signals")
     wrap(derivatives, "take_columns", items=ncols(1), sample=True)
     for name in ("one_amplitude_search", "two_amplitude_search"):
         wrap(grid_search, name)
-    wrap(grid_search, "dots", items=lambda a, k: int((np.asarray(a[2]) >= 0).sum()))
+    wrap(grid_search, "dots", items=valid)
     wrap(grid_search.PairPlan, "__init__", "PairPlan")
     wrap(derivatives._OnDemand, "_synthesize", "_OnDemand._synthesize", items=ncols(1), sample=True)
     wrap(one_amplitude_fit, "model_signals_cpu", items=ncols(0))

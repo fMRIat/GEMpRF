@@ -103,7 +103,7 @@ class PRFSpace:
         """Forget what is derived from the grid and its validation; rebuilt on first use. The validated points used to
         be gathered from the full grid on every access, several times per Y-batch: 268 MB per access for CSS on
         coimbra24's grid (2026-11-10: 30 s per input), 3.5 GB for DN."""
-        self._points_cpu = self._points_gpu = self._full_to_validated = None
+        self._points_cpu = self._points_gpu = self._full_to_validated = self._full_to_validated_gpu = None
         self._neighbour_lookup = None
 
     @property
@@ -218,42 +218,59 @@ class PRFSpace:
         columns = np.where(inside[:, None, :], columns, -1)
         return columns.reshape(len(full), -1)
 
-    def window_columns(self, xy_rows, first_axis_idx, window) -> np.ndarray:
+    def _xy_lattice(self):
+        """Lattice position of every xy point and the xy row at each lattice cell (-1: none), computed once."""
+        if getattr(self, "_lattice", None) is None:
+            steps = self.get_grid_steps()[:self.points_xy.shape[1]]
+            origin = self.points_xy.min(axis=0)
+            lattice = np.rint((self.points_xy - origin) / np.where(steps > 0, steps, 1.0)).astype(np.int64)
+            if not np.allclose(origin + lattice * steps, self.points_xy, atol=1e-6 * max(1.0, steps.max())):
+                raise NotImplementedError("staged search needs a regular xy grid")
+            row_at = np.full(tuple(lattice.max(axis=0) + 1), -1, dtype=np.int64)
+            row_at[tuple(lattice.T)] = np.arange(len(lattice))
+            self._lattice = (lattice, row_at)
+        return self._lattice
+
+    def window_columns(self, xy_rows, first_axis_idx, window, xp=np):
         """Candidates of GEM's staged search: for each (xy row, index on the first extra axis), the validated columns
         of the grid points within +-``window`` grid steps in x, y and on the first extra axis, crossed with every value
-        of the other extra axes. Returns a host (len(xy_rows), m) int64 array padded with -1 (outside the grid, or not
-        validated). The xy points must form a regular lattice (GEM's default grid)."""
-        steps = self.get_grid_steps()[:self.points_xy.shape[1]]
-        origin = self.points_xy.min(axis=0)
-        lattice = np.rint((self.points_xy - origin) / np.where(steps > 0, steps, 1.0)).astype(np.int64)
-        if not np.allclose(origin + lattice * steps, self.points_xy, atol=1e-6 * max(1.0, steps.max())):
-            raise NotImplementedError("staged search needs a regular xy grid")
-        shape_xy = lattice.max(axis=0) + 1
-        row_at = np.full(tuple(shape_xy), -1, dtype=np.int64)
-        row_at[tuple(lattice.T)] = np.arange(len(lattice))
+        of the other extra axes. Returns a (len(xy_rows), m) int64 array padded with -1 (outside the grid, or not
+        validated), on the host or (``xp`` CuPy) on the current GPU. The xy points must form a regular lattice (GEM's
+        default grid). On the host this was ~3 s per batch on coimbra24's elliptical grid (2026-11-10)."""
+        lattice, row_at = (xp.asarray(a) for a in self._xy_lattice())
+        shape_xy = np.array(row_at.shape)
         shape_extra = tuple(len(dim) for dim in self.extra_dimensions)
-        centres, k = np.asarray(first_axis_idx).reshape(-1, 1), 1
+        centres, k = xp.asarray(first_axis_idx).reshape(-1, 1), 1
         # a window wider than the grid is the whole grid: cap it, or the candidate arrays grow with the window
         w_xy = min(window, int(shape_xy.max()) - 1)
-        offsets = np.array(list(itertools.product(range(-w_xy, w_xy + 1), repeat=lattice.shape[1])), dtype=np.int64)
-        cell = lattice[np.asarray(xy_rows)][:, None, :] + offsets[None]                          # (V, O, dims)
-        inside = np.all((cell >= 0) & (cell < shape_xy), axis=2)
-        rows = np.where(inside, row_at[tuple(np.moveaxis(np.clip(cell, 0, shape_xy - 1), 2, 0))], -1)   # (V, O)
+        offsets = xp.asarray(list(itertools.product(range(-w_xy, w_xy + 1), repeat=lattice.shape[1])), dtype=np.int64)
+        cell = lattice[xp.asarray(xy_rows)][:, None, :] + offsets[None]                          # (V, O, dims)
+        inside = xp.all((cell >= 0) & (cell < xp.asarray(shape_xy)), axis=2)
+        clipped = xp.clip(cell, 0, xp.asarray(shape_xy - 1))
+        rows = xp.where(inside, row_at[tuple(clipped[..., j] for j in range(lattice.shape[1]))], -1)   # (V, O)
 
-        # the first extra axis: +-w steps around the centre; the other axes: every value
-        steps_k = np.array(list(itertools.product(*(range(-min(window, n - 1), min(window, n - 1) + 1)
-                                                    for n in shape_extra[:k]))), dtype=np.int64)       # (A, k)
+        # the first extra axis: +-w steps around the centre; the other axes: every value. Flat extra index: the
+        # C-order strides of the extra axes (ravel_multi_index, written out for NumPy and CuPy alike)
+        strides = np.cumprod((1,) + shape_extra[:0:-1])[::-1]
+        steps_k = xp.asarray(list(itertools.product(*(range(-min(window, n - 1), min(window, n - 1) + 1)
+                                                      for n in shape_extra[:k]))), dtype=np.int64)     # (A, k)
         idx = centres[:, None, :] + steps_k[None]                                                     # (V, A, k)
-        first_ok = np.all((idx >= 0) & (idx < np.asarray(shape_extra[:k])), axis=2)                   # (V, A)
-        idx = np.clip(idx, 0, np.asarray(shape_extra[:k]) - 1)
+        first_ok = xp.all((idx >= 0) & (idx < xp.asarray(shape_extra[:k])), axis=2)                   # (V, A)
+        idx = xp.clip(idx, 0, xp.asarray(shape_extra[:k]) - 1)
         rest = np.array(list(itertools.product(*(range(n) for n in shape_extra[k:]))), dtype=np.int64).reshape(-1, len(shape_extra) - k)
-        extra = np.ravel_multi_index((*(idx[:, :, None, j] for j in range(k)), *(r[None, None, :] for r in rest.T)), shape_extra)
-        per_xy = int(np.prod(shape_extra))
-        full = rows[:, :, None, None] * per_xy + extra[:, None, :, :]                             # (V, O, A, R)
-        full_to_validated = self.full_to_validated
+        extra = (idx * xp.asarray(strides[:k])).sum(axis=2)[:, :, None] + xp.asarray(rest @ strides[k:])[None, None, :]
+        full = rows[:, :, None, None] * int(np.prod(shape_extra)) + extra[:, None, :, :]         # (V, O, A, R)
+        full_to_validated = self.full_to_validated if xp is np else self.full_to_validated_gpu
         ok = (rows >= 0)[:, :, None, None] & first_ok[:, None, :, None]
-        columns = np.where(ok, full_to_validated[np.where(ok, full, 0)], -1)
+        columns = xp.where(ok, full_to_validated[xp.where(ok, full, 0)], -1)
         return columns.reshape(len(rows), -1)
+
+    @property
+    def full_to_validated_gpu(self):
+        """full_to_validated on the default GPU (the staged search's candidate windows)."""
+        if self._full_to_validated_gpu is None:
+            self._full_to_validated_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=(self.full_to_validated,))
+        return self._full_to_validated_gpu
 
     # validate the multi-dimensional points (e.g. in case of DoG model, sigma2 should be greater than sigma1)
     @property

@@ -39,10 +39,10 @@ class OneAmplitudeFit:
         self.bytes_per_vertex = refine_bytes_per_vertex(prf_space, O_gpu.shape[0])
 
     def scores_at(self, Y, signals, columns):
-        """y . s' (V, n) at the per-vertex grid columns ``columns`` from ``signals(cols)`` (-1 and degenerate: -inf)."""
-        columns = np.asarray(columns)
+        """y . s' (V, n) at the per-vertex grid columns ``columns`` (host or GPU) from ``signals(cols)`` (-1 and
+        degenerate: -inf)."""
         e = GridFit._fold_positive_infinity(dots(Y, lambda c: [signals(c)], columns)[0])
-        return cp.where(cp.asarray(columns >= 0), e, -cp.inf)
+        return cp.where(cp.asarray(columns) >= 0, e, -cp.inf)
 
     def candidate_scores(self, Y, columns):
         """y . s' (V, n) at the per-vertex grid columns ``columns`` (-1 -> -inf), from the on-demand source."""

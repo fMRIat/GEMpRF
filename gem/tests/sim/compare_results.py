@@ -2,7 +2,8 @@
 
     python -m gem.tests.sim.compare_results REFERENCE_DIR NEW_DIR [--tol 1e-6]
 
-For every ``*_estimates.h5`` present in both (matched by path relative to the tree): per output parameter the largest
+For every ``*_estimates.h5`` or ``.json`` present in both (matched by path relative to the tree, whatever the format:
+GEM <= 0.1 wrote JSON, rounded to 4 decimals, so use ``--tol 1e-4`` against it): per output parameter the largest
 absolute difference and how many vertices differ by more than ``--tol``, and the vertices whose grid fallback differs
 (reverted in one run only). Files present in one tree only are listed. Exit status 0 always: this reports, it does not
 judge.
@@ -14,6 +15,13 @@ import os
 import numpy as np
 
 from .evaluate import read_estimates
+
+
+def find_results(root):
+    """{path relative to ``root`` without the extension: file} of every *_estimates.h5 / .json below ``root``."""
+    files = glob.glob(os.path.join(root, "**", "*_estimates.h5"), recursive=True) + \
+        glob.glob(os.path.join(root, "**", "*_estimates.json"), recursive=True)
+    return {os.path.splitext(os.path.relpath(p, root))[0]: p for p in sorted(files)}
 
 
 def compare_file(a, b, tol):
@@ -40,8 +48,7 @@ def main(argv=None):
     ap.add_argument("new")
     ap.add_argument("--tol", type=float, default=1e-6)
     args = ap.parse_args(argv)
-    find = lambda root: {os.path.relpath(p, root): p for p in glob.glob(os.path.join(root, "**", "*_estimates.h5"), recursive=True)}  # noqa: E731
-    ref, new = find(args.reference), find(args.new)
+    ref, new = find_results(args.reference), find_results(args.new)
     common = sorted(set(ref) & set(new))
     for only, label in ((sorted(set(ref) - set(new)), "reference only"), (sorted(set(new) - set(ref)), "new only")):
         if only:

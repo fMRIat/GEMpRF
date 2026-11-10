@@ -107,8 +107,7 @@ class TwoAmplitudeFit:
     def _pair_terms_at(self, Y, columns, source, r_all=None):
         """p_1, p_2 (y . s' of each regressor) and r = s'_1 . s'_2 at the per-vertex grid columns ``columns`` (V, n),
         each unique grid point's signals fetched once from ``source``; r from ``r_all`` (every grid point) if given
-        (invalid columns: p = -inf, r = 0)."""
-        columns = np.asarray(columns)
+        (invalid columns: p = -inf, r = 0). ``columns`` on the host or the GPU."""
         units, r_parts = [], []
 
         def fetch(u):                                                  # u: unique grid points, ascending over calls
@@ -120,7 +119,9 @@ class TwoAmplitudeFit:
 
         p = GridFit._fold_positive_infinity(dots(Y, fetch, columns))
         with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-            valid, at = cp.asarray(columns >= 0), cp.asarray(np.where(columns >= 0, columns, 0))
+            columns = cp.asarray(columns)
+            valid = columns >= 0
+            at = cp.where(valid, columns, 0)
             if r_all is None:                                          # invalid entries: any in-range index, masked below
                 units_gpu = cp.asarray(np.concatenate(units))
                 r_all, at = cp.concatenate(r_parts), cp.minimum(cp.searchsorted(units_gpu, at), len(units_gpu) - 1)
@@ -130,9 +131,9 @@ class TwoAmplitudeFit:
 
     def candidate_scores(self, Y, columns):
         """Score (V, n) at the per-vertex grid columns ``columns`` (-1 -> -inf), from the on-demand source."""
-        p_1, p_2, r = self._pair_terms_at(Y, np.asarray(columns), self.source, self.r)
+        p_1, p_2, r = self._pair_terms_at(Y, columns, self.source, self.r)
         e = two_amplitudes.score(p_1, p_2, r, second_sign=self.model.second_sign, xp=cp)[0]
-        return cp.where(cp.asarray(np.asarray(columns) >= 0) & cp.isfinite(e), e, -cp.inf)
+        return cp.where((cp.asarray(columns) >= 0) & cp.isfinite(e), e, -cp.inf)
 
     def neighbour_vectors(self, Y, state, columns):
         """[e, de/dtheta] (V, n, d + 1) at the grid points ``columns`` (V, n; -1 = no neighbour); [e] (V, n, 1)

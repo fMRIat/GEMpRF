@@ -84,3 +84,36 @@ def test_batch_fetcher_slices_ranges_and_gathers_columns_across_batches(gpu):
     assert n == 30
     for cols in (np.arange(8, 20), np.array([0, 13, 29, 13])):
         assert np.array_equal(cp.asnumpy(fetch(cols)), S[:, cols])
+
+
+def test_staged_windows_on_the_gpu_are_the_host_windows(gpu):
+    """PRFSpace.window_columns with xp=cupy (the staged search's candidates) gives exactly the host's columns, also for
+    a cut grid and a window wider than an axis."""
+    from gem.space.PRFSpace import PRFSpace
+    xx = np.linspace(-4, 4, 9)
+    xm, ym = np.meshgrid(xx, xx)
+    sp = PRFSpace(np.column_stack((xm.ravel(), ym.ravel())),
+                  PRFSpace.make_extra_dimensions(np.linspace(0.5, 2, 4), np.array([1., 2, 3]), np.array([-1., 0, 1])))
+    sp.convert_spatial_to_multidim()
+    sp.keep_points(np.arange(len(sp.multi_dim_points_cpu)) % 5 != 0)
+    rng = np.random.default_rng(4)
+    xy_rows, first = rng.integers(0, len(xx) ** 2, 30), rng.integers(0, 4, 30)
+    for window in (1, 2, 5):
+        host = sp.window_columns(xy_rows, first, window)
+        assert np.array_equal(cp.asnumpy(sp.window_columns(xy_rows, first, window, xp=cp)), host), window
+
+
+def test_pinned_gather_returns_the_host_rows(gpu):
+    """The host stores' gather (several threads into a reusable pinned buffer): host[cols] as float64 (T, n), for both
+    store dtypes, repeated and growing requests, in any column order -- and results kept on the GPU stay intact while
+    the next request refills the buffer (two regressors' signals are requested back to back; without waiting for the
+    asynchronous copy from pinned memory the first was overwritten)."""
+    from gem.fitting.derivatives import _PinnedGather
+    rng = np.random.default_rng(5)
+    gather = _PinnedGather(threads=3)
+    for dtype in (np.float64, np.float32):
+        host = rng.standard_normal((200_000, 174)).astype(dtype)
+        requests = [rng.integers(0, len(host), n) for n in (5, 60_000, 50, 60_000, 199_999)]
+        results = [gather.columns(host, cols) for cols in requests]               # nothing read back in between
+        for cols, got in zip(requests, results):
+            assert got.dtype == cp.float64 and np.array_equal(cp.asnumpy(got), host[cols].T.astype(np.float64)), (dtype, len(cols))

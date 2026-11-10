@@ -48,23 +48,25 @@ class StagedFit:
         self._seeds, self._next = seeds[order], 0
         return order
 
-    def candidates(self, seed_winners):
-        """(V, m) model grid columns within the window around each seed winner (-1 padded)."""
+    def candidates(self, seed_winners, xp=np):
+        """(V, m) model grid columns within the window around each seed winner (-1 padded), on the host or (``xp``
+        CuPy) on the current GPU."""
         seed_full = self.seed.space.validated_full_indices[np.asarray(seed_winners)]
         xy_rows, size_idx = np.divmod(seed_full, len(self.seed.space.extra_dimensions[0]))
-        columns = self.space.window_columns(xy_rows, size_idx, self.window)
+        columns = self.space.window_columns(xy_rows, size_idx, self.window, xp=xp)
         # The Gaussian grid is not cut by stimulus coverage or by the model's validity, so a seed can land where the
         # model has no valid point within the window (GPU 2026-11-08: CSS and DN, windows 1-2): widen it for those.
-        window, empty = self.window, ~(columns >= 0).any(axis=1)
+        host = cp.asnumpy if xp is cp else np.asarray
+        window, empty = self.window, host(~(columns >= 0).any(axis=1))
         while empty.any():
             window *= 2
-            wider = self.space.window_columns(xy_rows[empty], size_idx[empty], window)
+            wider = self.space.window_columns(xy_rows[empty], size_idx[empty], window, xp=xp)
             width = max(columns.shape[1], wider.shape[1])
-            columns = np.pad(columns, ((0, 0), (0, width - columns.shape[1])), constant_values=-1)
-            columns[empty] = np.pad(wider, ((0, 0), (0, width - wider.shape[1])), constant_values=-1)
+            columns = xp.pad(columns, ((0, 0), (0, width - columns.shape[1])), constant_values=-1)
+            columns[xp.asarray(empty)] = xp.pad(wider, ((0, 0), (0, width - wider.shape[1])), constant_values=-1)
             if window > 2 * max(len(self.space.points_xy), *(len(d) for d in self.space.extra_dimensions)):
                 break
-            empty = ~(columns >= 0).any(axis=1)
+            empty = host(~(columns >= 0).any(axis=1))
         return columns
 
     def grid_search(self, Y):
@@ -75,15 +77,16 @@ class StagedFit:
         else:
             seed_winners, seed_state = self.seed.grid_search(Y)
             del seed_state                                            # the Gaussian error matrix: not needed further
-        columns = self.candidates(cp.asnumpy(seed_winners))
-        if not (columns >= 0).any(axis=1).all():
-            raise ValueError("staged search: a vertex has no valid model grid point in its window; widen window_steps")
-        scores = self.inner.candidate_scores(Y, columns)
-        best = cp.argmax(scores, axis=1)
-        winners = columns[np.arange(len(columns)), cp.asnumpy(best)]
-        first_valid = columns[np.arange(len(columns)), np.argmax(columns >= 0, axis=1)]
-        winners = np.where(winners >= 0, winners, first_valid)       # every candidate degenerate (-inf): any valid one
-        return winners, (None, scores[cp.arange(len(columns)), best])
+        with cp.cuda.Device(ggm.get_instance().default_gpu_id):
+            columns = self.candidates(cp.asnumpy(seed_winners), xp=cp)
+            if not bool((columns >= 0).any(axis=1).all()):
+                raise ValueError("staged search: a vertex has no valid model grid point in its window; widen window_steps")
+            scores = self.inner.candidate_scores(Y, columns)
+            rows, best = cp.arange(len(columns)), cp.argmax(scores, axis=1)
+            winners = columns[rows, best]
+            first_valid = columns[rows, cp.argmax(columns >= 0, axis=1)]
+            winners = cp.where(winners >= 0, winners, first_valid)   # every candidate degenerate (-inf): any valid one
+            return cp.asnumpy(winners), (None, scores[rows, best])
 
     def grid_points(self, winners):
         return self.space.multi_dim_points_cpu[winners]

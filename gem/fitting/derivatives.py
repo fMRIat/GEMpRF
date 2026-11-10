@@ -15,8 +15,11 @@ synthesizes them once into host memory ("host").
 ``OnDemandSignals`` does the same for the signals s' themselves (staged search, gem.fitting.staged_fit). The terms
 y_v . ds'/dtheta are formed per (vertex, column) pair (gem.fitting.grid_search.dots).
 """
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import cupy as cp
+import cupyx
 
 from gem.fitting.grid_search import dots
 from gem.signals.signal_synthesizer import SignalSynthesizer
@@ -89,6 +92,29 @@ class OnDemandSignals(_OnDemand):
         return self._synthesize(cols, derivatives=False)[0]
 
 
+class _PinnedGather:
+    """Rows of a host array, gathered by several threads into a reusable pinned buffer and copied to the default GPU
+    from there (coimbra24 elliptical, 2026-11-10: the single-threaded gather and the pageable copy were 12 of an input's
+    24 s of staged search; bench: 3.4 -> 7M rows/s, 5.4 -> 11.8 GB/s)."""
+
+    def __init__(self, threads=8):
+        self.threads, self.pool, self.buffer = threads, ThreadPoolExecutor(threads), None
+
+    def columns(self, host, cols):
+        """host[cols] of a (n, T) host array as a (T, len(cols)) float64 array on the default GPU."""
+        cols, n = np.asarray(cols), len(cols)
+        if self.buffer is None or len(self.buffer) < n or self.buffer.dtype != host.dtype or self.buffer.shape[1] != host.shape[1]:
+            self.buffer = cupyx.empty_pinned((max(n, 1), host.shape[1]), dtype=host.dtype)
+        out, bounds = self.buffer[:n], np.linspace(0, n, self.threads + 1).astype(int)
+        list(self.pool.map(lambda a, b: np.take(host, cols[a:b], axis=0, out=out[a:b]), bounds[:-1], bounds[1:]))
+        with cp.cuda.Device(ggm.get_instance().default_gpu_id):
+            device = cp.asarray(out)
+            # from pinned memory CuPy copies asynchronously: finish it before the buffer is refilled (without this a
+            # second request overwrote the first one's rows in flight, coimbra24 2026-11-10: 80% of vertices wrong)
+            cp.cuda.get_current_stream().synchronize()
+            return cp.ascontiguousarray(device.T, dtype=cp.float64)
+
+
 class HostCachedSignals:
     """The signals s' of every column of an on-demand source, synthesized once at setup and kept in host memory, so
     that ``signals(cols)`` gathers them instead of synthesizing them again for every batch of every input.
@@ -103,7 +129,7 @@ class HostCachedSignals:
     def __init__(self, source, dtype=np.float64, chunk=1 << 20):
         n = int(source.starts[-1])
         self.exact = self if np.dtype(dtype) == np.float64 else source
-        self.host = None
+        self.host, self.gather = None, _PinnedGather()
         for start in range(0, n, chunk):
             part = cp.asnumpy(source.signals(np.arange(start, min(start + chunk, n))).T)    # (columns, T)
             if self.host is None:
@@ -111,8 +137,7 @@ class HostCachedSignals:
             self.host[start:start + len(part)] = part
 
     def signals(self, cols):
-        with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-            return cp.ascontiguousarray(cp.asarray(self.host[np.asarray(cols)]).T, dtype=cp.float64)
+        return self.gather.columns(self.host, cols)
 
 
 class OnDemandDerivatives(_OnDemand):
@@ -130,7 +155,7 @@ class HostCachedDerivatives:
 
     def __init__(self, source, chunk=1 << 19):
         n = int(source.starts[-1])
-        self.host = None
+        self.host, self.gather = None, _PinnedGather()
         for start in range(0, n, chunk):
             parts = [cp.asnumpy(d.T) for d in source.signals(np.arange(start, min(start + chunk, n)))]   # (columns, T)
             if self.host is None:
@@ -139,9 +164,7 @@ class HostCachedDerivatives:
                 self.host[k, start:start + len(part)] = part
 
     def signals(self, cols):
-        cols = np.asarray(cols)
-        with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-            return [cp.ascontiguousarray(cp.asarray(h[cols]).T) for h in self.host]
+        return [self.gather.columns(h, cols) for h in self.host]
 
     def neighbour_terms(self, Y, columns):
         return dots(Y, self.signals, columns)
