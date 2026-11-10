@@ -160,6 +160,17 @@ class Stimulus:
         return float(dx * abs(self.y_range_cpu[1] - self.y_range_cpu[0])) if len(self.y_range_cpu) > 1 else float(dx)
 
     @property
+    def stimulated_pixels(self):
+        """The pixels the stimulus reaches in any frame: their flat indices (the row-major layout of stimulus_data_cpu)
+        and their x and y. A pixel it never reaches adds exactly 0 to every model signal."""
+        if getattr(self, "_stimulated_pixels", None) is None:
+            cols = self.resampled_data.shape[1]
+            idx = np.flatnonzero(np.any(self.resampled_data != 0, axis=2))
+            rows_of, cols_of = np.divmod(idx, cols)
+            self._stimulated_pixels = (idx, self.x_range_cpu[cols_of], self.y_range_cpu[rows_of])
+        return self._stimulated_pixels
+
+    @property
     def neural_data_cpu(self):
         """The stimulus before the HRF, (pixels, frames) float64 in the layout of stimulus_data_cpu: what a model
         that is nonlinear before the HRF (CSS) sums its pRF over."""

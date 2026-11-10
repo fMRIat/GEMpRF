@@ -110,7 +110,7 @@ def test_cuda_kernels_match_the_formula():
     for which, name in enumerate(("value", "dx", "dy", "ds", "de1", "de2")):
         out = cp.zeros(len(points) * xx.size)
         module.get_function(f"egc_{name}_kernel")((2, len(points)), (1024,), (
-            out, cp.asarray(points.ravel()), cp.asarray(xs), cp.asarray(ys), np.int32(5), np.int32(len(ys)),
-            np.int32(len(xs)), np.int32(len(points))))
+            out, cp.asarray(points.ravel()), cp.asarray(xx.ravel()), cp.asarray(yy.ravel()), np.int32(5),
+            np.int32(xx.size), np.int32(len(points))))
         expected = np.stack([ellipse_term(which, xx.ravel() - p[0], yy.ravel() - p[1], *p[2:]) for p in points])
         assert np.allclose(cp.asnumpy(out).reshape(len(points), -1), expected, rtol=1e-12, atol=1e-14), name

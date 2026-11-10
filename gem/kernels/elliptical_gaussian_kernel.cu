@@ -52,16 +52,13 @@ extern "C"
 	}
 
 #define ELLIPSE_KERNEL(NAME, WHICH)                                                                          \
-	__global__ void NAME(double* result_curves, double* prfPointsArgsFlatArr, double* stimulus_vf_points_x,     \
-	                     double* stimulus_vf_points_y, int num_dimensions, int nStimulusRows, int nStimulusCols,  \
-	                     int numTotalCurves)                                                                      \
+	__global__ void NAME(double* result_curves, double* prfPointsArgsFlatArr, double* pixel_x, double* pixel_y,   \
+	                     int num_dimensions, int numPixels, int numTotalCurves)                                   \
 	{                                                                                                            \
-		const int numPixels = nStimulusRows * nStimulusCols;                                                     \
 		const int pixIdx = blockIdx.x * blockDim.x + threadIdx.x;                                                \
 		if (pixIdx >= numPixels) return;                                                                         \
-		const int stim_vf_row = pixIdx / nStimulusCols;                                                          \
-		const double y = stimulus_vf_points_y[stim_vf_row];                                                      \
-		const double x = stimulus_vf_points_x[pixIdx - stim_vf_row * nStimulusCols];                             \
+		const double x = pixel_x[pixIdx];                                                                        \
+		const double y = pixel_y[pixIdx];                                                                        \
 		for (int p = blockIdx.y; p < numTotalCurves; p += gridDim.y)                                             \
 		{                                                                                                        \
 			const double* q = prfPointsArgsFlatArr + (size_t)p * num_dimensions;                                 \

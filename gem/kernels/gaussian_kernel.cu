@@ -26,24 +26,20 @@ extern "C"
 	__global__ void gc_using_args_arrays_cuda_Kernel(
 		double* result_gaussian_curves,
 		double* prfPointsArgsFlatArr,
-		double* stimulus_vf_points_x,
-		double* stimulus_vf_points_y,
+		double* pixel_x,
+		double* pixel_y,
 		int num_dimensions,	// for a Gaussian model, num_dimensions = 3
-		int nStimulusRows,
-		int nStimulusCols,
+		int numPixels,
 		int numTotalGaussianCurves
 	)
 	{
-		const int numPixels = nStimulusRows * nStimulusCols;
 		const int pixIdx = blockIdx.x * blockDim.x + threadIdx.x;
 		if (pixIdx >= numPixels) return;
 
-		// The stimulus point this thread is responsible for is the same for every curve, so it is
-		// read once here rather than once per curve.
-		const int stim_vf_row = pixIdx / nStimulusCols;
-		const int stim_vf_col = pixIdx - (stim_vf_row * nStimulusCols);
-		const double y = stimulus_vf_points_y[stim_vf_row];
-		const double x = stimulus_vf_points_x[stim_vf_col];
+		// The pixel this thread is responsible for is the same for every curve, so it is read once here
+		// rather than once per curve.
+		const double x = pixel_x[pixIdx];
+		const double y = pixel_y[pixIdx];
 
 		for (int prfPointIdx = blockIdx.y; prfPointIdx < numTotalGaussianCurves; prfPointIdx += gridDim.y)
 		{
@@ -65,22 +61,18 @@ extern "C"
 	__global__ void dgc_dx_using_args_arrays_cuda_Kernel(
 		double* result_Dx_gaussian_curves,
 		double* prfPointsArgsFlatArr,
-		double* stimulus_vf_points_x,
-		double* stimulus_vf_points_y,
+		double* pixel_x,
+		double* pixel_y,
 		int num_dimensions,	// for a Gaussian model, num_dimensions = 3
-		int nStimulusRows,
-		int nStimulusCols,
+		int numPixels,
 		int numTotalGaussianCurves
 	)
 	{
-		const int numPixels = nStimulusRows * nStimulusCols;
 		const int pixIdx = blockIdx.x * blockDim.x + threadIdx.x;
 		if (pixIdx >= numPixels) return;
 
-		const int stim_vf_row = pixIdx / nStimulusCols;
-		const int stim_vf_col = pixIdx - (stim_vf_row * nStimulusCols);
-		const double y = stimulus_vf_points_y[stim_vf_row];
-		const double x = stimulus_vf_points_x[stim_vf_col];
+		const double x = pixel_x[pixIdx];
+		const double y = pixel_y[pixIdx];
 
 		for (int prfPointIdx = blockIdx.y; prfPointIdx < numTotalGaussianCurves; prfPointIdx += gridDim.y)
 		{
@@ -99,22 +91,18 @@ extern "C"
 	__global__ void dgc_dy_using_args_arrays_cuda_Kernel(
 		double* result_Dy_gaussian_curves,
 		double* prfPointsArgsFlatArr,
-		double* stimulus_vf_points_x,
-		double* stimulus_vf_points_y,
+		double* pixel_x,
+		double* pixel_y,
 		int num_dimensions,	// for a Gaussian model, num_dimensions = 3
-		int nStimulusRows,
-		int nStimulusCols,
+		int numPixels,
 		int numTotalGaussianCurves
 	)
 	{
-		const int numPixels = nStimulusRows * nStimulusCols;
 		const int pixIdx = blockIdx.x * blockDim.x + threadIdx.x;
 		if (pixIdx >= numPixels) return;
 
-		const int stim_vf_row = pixIdx / nStimulusCols;
-		const int stim_vf_col = pixIdx - (stim_vf_row * nStimulusCols);
-		const double y = stimulus_vf_points_y[stim_vf_row];
-		const double x = stimulus_vf_points_x[stim_vf_col];
+		const double x = pixel_x[pixIdx];
+		const double y = pixel_y[pixIdx];
 
 		for (int prfPointIdx = blockIdx.y; prfPointIdx < numTotalGaussianCurves; prfPointIdx += gridDim.y)
 		{
@@ -133,22 +121,18 @@ extern "C"
 	__global__ void dgc_dsigma_using_args_arrays_cuda_Kernel(
 		double* result_Dsigma_gaussian_curves,
 		double* prfPointsArgsFlatArr,
-		double* stimulus_vf_points_x,
-		double* stimulus_vf_points_y,
+		double* pixel_x,
+		double* pixel_y,
 		int num_dimensions,	// for a Gaussian model, num_dimensions = 3
-		int nStimulusRows,
-		int nStimulusCols,
+		int numPixels,
 		int numTotalGaussianCurves
 	)
 	{
-		const int numPixels = nStimulusRows * nStimulusCols;
 		const int pixIdx = blockIdx.x * blockDim.x + threadIdx.x;
 		if (pixIdx >= numPixels) return;
 
-		const int stim_vf_row = pixIdx / nStimulusCols;
-		const int stim_vf_col = pixIdx - (stim_vf_row * nStimulusCols);
-		const double y = stimulus_vf_points_y[stim_vf_row];
-		const double x = stimulus_vf_points_x[stim_vf_col];
+		const double x = pixel_x[pixIdx];
+		const double y = pixel_y[pixIdx];
 
 		for (int prfPointIdx = blockIdx.y; prfPointIdx < numTotalGaussianCurves; prfPointIdx += gridDim.y)
 		{

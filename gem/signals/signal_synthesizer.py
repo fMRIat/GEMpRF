@@ -9,15 +9,14 @@
 """
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
 from typing import List
 import numpy as np
 import cupy as cp
-import matplotlib.pyplot as plt
 from enum import Enum
 
-from gem.model.selected_prf_model import SelectedPRFModel
 from gem.model.prf_stimulus import Stimulus
 from gem.model.prf_model import PRFModel
 from gem.space.PRFSpace import PRFSpace
@@ -26,7 +25,6 @@ from gem.utils.gem_write_to_file import GemWriteToFile
 from gem.utils.logger import Logger
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 
-DEBUG = False
 
 #: model curves (and their timecourses) synthesized per chunk, at most
 CHUNK_BYTES = 2 * 1024 ** 3
@@ -59,115 +57,43 @@ class SignalSynthesizer:
 
     """Compute the model curves (Gaussian curves, DoG curves, etc.) based on the selected PRF model"""
     @classmethod
-    def compute_signals_on_gpu(cls,
-                               model_type: SelectedPRFModel,
-                               stimulus_data_selected_gpu : cp.ndarray,
-                               stimulus_x_range : cp.ndarray,
-                               stimulus_y_range : cp.ndarray,
-                               stimulus_height : int,
-                               stimulus_width : int,
-                               cuda_kernel: cp.RawKernel,
-                               multi_dim_points_gpu: cp.ndarray,
-                               num_dimension: int) -> cp.ndarray:
-        # one curve for each point
-        num_model_curves = len(multi_dim_points_gpu)
-        # these are just the model curves (e.g. gaussian, DoG etc.)
+    def compute_signals_on_gpu(cls, stimulus_data_selected_gpu, pixel_x, pixel_y, cuda_kernel, multi_dim_points_gpu, num_dimension):
+        """Model signals (curves, frames): the kernel's model curves at the pixels (pixel_x, pixel_y), times the stimulus
+        at those pixels (pixels, frames)."""
+        num_model_curves, num_pixels = len(multi_dim_points_gpu), len(pixel_x)
         # every element is written by the kernel (threads over pixels, a grid-stride over curves): no memset
-        result_model_curves_gpu = cp.empty((num_model_curves * stimulus_height * stimulus_width), dtype=cp.float64)
+        model_curves = cp.empty((num_model_curves, num_pixels), dtype=cp.float64)
+        block_dim, grid_dim = SignalSynthesizer.__set_kernel_config(num_model_curves=num_model_curves, num_pixels=num_pixels)
+        cuda_kernel(grid_dim, block_dim, (model_curves, multi_dim_points_gpu.ravel(), pixel_x, pixel_y,
+                                          np.int32(num_dimension), np.int32(num_pixels), np.int32(num_model_curves)))
+        return cp.dot(model_curves, stimulus_data_selected_gpu)
 
-        # we may have more than 3 dimensions, we need to flatten out data, each cuda thread responsible to compute a model curve for a single point
-        # sample points data [(0, 0, 1, 2), (-9, -9, 8, 5).....]
-        flattened_points_gpu = multi_dim_points_gpu.ravel()
-
-        # call the CUDA kernel
-        block_dim, grid_dim = SignalSynthesizer.__set_kernel_config(num_model_curves=num_model_curves,
-                                                                    num_pixels=stimulus_height * stimulus_width)
-        cuda_kernel(grid_dim, block_dim,
-                    (result_model_curves_gpu,
-                     flattened_points_gpu,
-                     stimulus_x_range,
-                     stimulus_y_range,
-                     num_dimension,
-                     stimulus_height,
-                     stimulus_width,
-                     num_model_curves))
-
-        # each row contains a flat model curve for a single point (e.g. gaussian curve for a single point)
-        model_curves_rm_gpu = result_model_curves_gpu.reshape(
-            (num_model_curves, stimulus_height * stimulus_width))
-        # stimulus data is column major
-        signal_rowmajor_gpu = cp.dot(model_curves_rm_gpu, stimulus_data_selected_gpu)
-
-        if (DEBUG):
-            if (True):                
-                # plot the model curves
-                #...plot pRF
-                gc = cp.asnumpy(model_curves_rm_gpu)
-                center_gc_idx = int(num_model_curves // 2) #...if you want center pRF
-                gc_idx = 20
-                pRF = (cp.asnumpy(gc[gc_idx, :])).reshape((101, 101))
-                maxEcc_dummy = 9.0 # 13.5
-                fig, ax = plt.subplots()
-                ax.imshow(pRF, cmap='hot', origin='lower', extent=(-maxEcc_dummy, maxEcc_dummy, -maxEcc_dummy, maxEcc_dummy))
-                ax.set_xlabel('X')
-                ax.set_ylabel('Y')
-                ax.set_title('pRF')
-                ax.set_xticks([-maxEcc_dummy, 0, maxEcc_dummy]) # NOTE: hardcorded value for plot, maxEcc_dummy = 13.5
-                ax.set_yticks([-maxEcc_dummy, 0, maxEcc_dummy])
-                plt.show()
-
-                # plot the signal
-                plt.figure()
-                plt.plot(cp.asnumpy(signal_rowmajor_gpu[center_gc_idx, :]))
-                Logger.print_red_message(
-                    message="GEM-WARNING: Turn off the debug flag.")
-
-        return signal_rowmajor_gpu
-    
     @classmethod
     def get_stimulus_data_on_selected_gpu(cls, stimulus : Stimulus, selected_device_id : int, neural : bool = False):
-        # neural: the stimulus before the HRF (models nonlinear before the HRF), cached per device like below
-        if neural:
-            cache = stimulus.__dict__.setdefault("_per_device_neural_gpu_data", {})
-            if selected_device_id not in cache:
-                with cp.cuda.Device(selected_device_id):
-                    cache[selected_device_id] = (cp.asarray(stimulus.neural_data_cpu), cp.asarray(stimulus.x_range_cpu),
-                                                 cp.asarray(stimulus.y_range_cpu))
-            return cache[selected_device_id]
-
-        # transfer stimulus data on the selected device, if the selecte device is not 0
-        if(ggm.get_instance().default_gpu_id == selected_device_id):
-            return stimulus.stimulus_data_gpu, stimulus.x_range_gpu, stimulus.y_range_gpu
-
-        # NOTE: cache the copy per device. This used to re-upload the whole stimulus on every call,
-        # and the refined-signal synthesis calls it twice per Y-batch, so the transferred volume grew
-        # with the batch count -- hundreds of GB per hemisphere, and worse the smaller the batches.
-        # The cache lives on the stimulus object so it is released with it, and each concatenated
-        # task keeps its own.
-        per_device_cache = getattr(stimulus, "_per_device_gpu_data", None)
-        if per_device_cache is None:
-            per_device_cache = {}
-            stimulus._per_device_gpu_data = per_device_cache
-
-        cached = per_device_cache.get(selected_device_id)
-        if cached is None:
+        """The stimulus at the pixels it ever reaches, (pixels, frames) -- before the HRF if ``neural`` (models
+        nonlinear before the HRF) -- and those pixels' x and y, cached per device on the stimulus. The others add
+        exactly 0 to every signal, so the model curves are only evaluated here (coimbra24: 56% of the 301^2 pixels).
+        The cache lives on the stimulus, so it is released with it; uploading on every call grew with the batch count
+        (hundreds of GB per hemisphere)."""
+        cache = stimulus.__dict__.setdefault("_per_device_stimulated_data", {})
+        key = (selected_device_id, bool(neural))
+        if key not in cache:
+            idx, pixel_x, pixel_y = stimulus.stimulated_pixels
+            data = stimulus.neural_data_cpu if neural else stimulus.stimulus_data_cpu
             with cp.cuda.Device(selected_device_id):
-                cached = (cp.asarray(stimulus.stimulus_data_cpu),
-                          cp.asarray(stimulus.x_range_cpu),
-                          cp.asarray(stimulus.y_range_cpu))
-            per_device_cache[selected_device_id] = cached
-
-        return cached
+                cache[key] = (cp.asarray(data[idx]), cp.asarray(pixel_x), cp.asarray(pixel_y))
+        return cache[key]
 
     @classmethod
     def hrf_convolve(cls, timecourses, hrf_curve):
         """Causal convolution of (n, T) timecourses with the HRF, truncated to T -- the convolution that
-        Stimulus.compute_hrf_convolved_stimulus_data applies to the stimulus (via FFT; NumPy or CuPy)."""
+        Stimulus.compute_hrf_convolved_stimulus_data applies to the stimulus -- as one product with the (T, T)
+        convolution matrix (NumPy or CuPy). An FFT per chunk was ~70% of CSS's synthesis (coimbra24, 2026-11-10)."""
         xp = cp.get_array_module(timecourses)
-        T = timecourses.shape[1]
-        n = T + len(hrf_curve) - 1
-        spectrum = xp.fft.rfft(timecourses, n, axis=1) * xp.fft.rfft(xp.asarray(hrf_curve), n)
-        return xp.fft.irfft(spectrum, n, axis=1)[:, :T]
+        T, hrf = timecourses.shape[1], xp.asarray(hrf_curve, dtype=xp.float64)
+        lag = xp.arange(T)[:, None] - xp.arange(T)[None, :]               # H[t, s] = hrf[t - s], 0 <= t - s < len
+        H = xp.where((lag >= 0) & (lag < len(hrf)), hrf[xp.clip(lag, 0, len(hrf) - 1)], 0.0)
+        return timecourses @ H.T
 
     @classmethod
     def downsample_frame_indices(cls, stimulus : Stimulus, stim_frames : int):
@@ -216,21 +142,15 @@ class SignalSynthesizer:
         -- returning one list of batches per output."""
         single = outputs is None
         outputs = [derivative_wrt] if single else list(outputs)
-        # results batches
-        result_batches = [] 
-
         # select the points for which the signals needs to be computed: apply the mask to the points
         if points_indices_mask is None:
             multi_dim_points_cpu = prf_multi_dim_points_cpu # prf_space.multi_dim_points_cpu
         else:
             multi_dim_points_cpu = prf_multi_dim_points_cpu[points_indices_mask] # prf_space.multi_dim_points_cpu[points_indices_mask]
 
-        # (rows, cols, frames): rows are the height. This used to read (width, height, frames), which only
-        # worked for square stimuli; a 1-D (one-row) or any non-square stimulus got x and y scrambled.
-        stim_height, stim_width, stim_frames = stimulus.data_shape()
-
+        stim_frames = stimulus.data_shape()[2]
         single_timecourse_length = stim_frames
-        model_curve_length = stim_height * stim_width
+        model_curve_length = len(stimulus.stimulated_pixels[0])           # the curves are evaluated at these pixels only
 
         # Every model signal is synthesized across the stimulus' full frame count -- the whole point
         # of high_temporal_resolution is that the HRF-convolved stimulus and the model timecourses
@@ -262,15 +182,13 @@ class SignalSynthesizer:
 
         per_gpu_assigned_batch_size = np.max([1, int(total_signals / num_gpus) + 1]) # NOTE: "+1" to deal with the case where the division is fractional
 
-        num_signals_computed = 0
-        for gpu_idx in range(num_gpus):
-            signal_rowmajor_batch_current_gpu = None              
-
-            selected_gpu_id = gpu_idx #available_gpus[gpu_idx]
+        def synthesize_on(gpu_idx):
+            """This GPU's share of the points: one batch per output."""
+            selected_gpu_id = gpu_idx
             with cp.cuda.Device(selected_gpu_id):  
                 # get stimulus data on the selected GPU
-                stimulus_data, stimulus_x_range, stimulus_y_range = SignalSynthesizer.get_stimulus_data_on_selected_gpu(stimulus = stimulus, selected_device_id = selected_gpu_id, neural = nonlinear)                    
-                rows_on_gpu = min(per_gpu_assigned_batch_size, total_signals - num_signals_computed)
+                stimulus_data, pixel_x, pixel_y = SignalSynthesizer.get_stimulus_data_on_selected_gpu(stimulus=stimulus, selected_device_id=selected_gpu_id, neural=nonlinear)
+                rows_on_gpu = max(0, min(per_gpu_assigned_batch_size, total_signals - gpu_idx * per_gpu_assigned_batch_size))
                 batches_current_gpu = [cp.zeros((rows_on_gpu, output_timecourse_length), dtype=cp.float64) for _ in outputs]
                                             
                 available_bytes = gpu_utils.device_available_mem_bytes(device_id=selected_gpu_id)                                
@@ -310,15 +228,7 @@ class SignalSynthesizer:
 
                     chunk_points_cpu = multi_dim_points_cpu[full_range_signals_in_chunk_indices]
                     summed = lambda kernel, points: SignalSynthesizer.compute_signals_on_gpu(  # noqa: E731
-                        model_type=prf_model.model_type,
-                        stimulus_data_selected_gpu=stimulus_data,
-                        stimulus_x_range=stimulus_x_range,
-                        stimulus_y_range=stimulus_y_range,
-                        stimulus_height=stim_height,
-                        stimulus_width=stim_width,
-                        cuda_kernel=kernel,
-                        multi_dim_points_gpu=cp.asarray(points),
-                        num_dimension=prf_model.kernel_num_dimensions)
+                        stimulus_data, pixel_x, pixel_y, kernel, cp.asarray(points), prf_model.kernel_num_dimensions)
                     if nonlinear:
                         # each Gaussian's drive u (shared by all outputs) and, for a derivative, the Gaussian derivative
                         # its chain rule needs (du_kernel: per Gaussian and parameter, x / y / sigma or None)
@@ -347,11 +257,16 @@ class SignalSynthesizer:
                     if nonlinear:
                         del us, params_gpu
 
-                for out_idx, batch in enumerate(batches_current_gpu):
-                    if len(result_batches) <= out_idx:
-                        result_batches.append([])
-                    result_batches[out_idx].append(batch)
-                num_signals_computed += rows_on_gpu
+                return batches_current_gpu
+
+        # one thread per GPU, so that their kernels and GEMMs overlap (in turn, each GPU's synchronous copies held the
+        # next one back)
+        if num_gpus > 1:
+            with ThreadPoolExecutor(num_gpus) as pool:
+                per_gpu = list(pool.map(synthesize_on, range(num_gpus)))
+        else:
+            per_gpu = [synthesize_on(0)]
+        result_batches = [list(batches) for batches in zip(*per_gpu)]
 
         return result_batches[0] if single else result_batches
 

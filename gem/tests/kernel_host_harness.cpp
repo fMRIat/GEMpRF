@@ -1,5 +1,7 @@
 // Compile gaussian_kernel.cu as host C++ and check that the pixel-major thread mapping produces
-// byte-identical output to the previous one-thread-per-curve mapping, for all four kernels.
+// byte-identical output to the previous one-thread-per-curve mapping, for all four kernels; the kernels
+// now take each pixel's coordinates, so they are driven with the lattice's pixels, and with a subset of
+// them (the stimulated pixels), which must give exactly those columns of the full output.
 //
 // The kernels' arithmetic was deliberately left untouched when the thread mapping changed, so this
 // is an equality check, not a closeness check. Driven by test_gaussian_kernel_values.py, which
@@ -55,10 +57,10 @@ static void old_kernel(Term term, double* out, const double* pts, const double* 
 // ---------------------------------------------------------------------------------------------
 // Drive the current kernels with the geometry __set_kernel_config() produces.
 // ---------------------------------------------------------------------------------------------
-typedef void (*KernelFn)(double*, double*, double*, double*, int, int, int, int);
+typedef void (*KernelFn)(double*, double*, double*, double*, int, int, int);
 
 static void launch(KernelFn kernel, int nCurves, int nPixels, int capY, double* out, double* pts,
-                   double* xr, double* yr, int nd, int nRows, int nCols) {
+                   double* px, double* py, int nd) {
     blockDim = {256, 1, 1};
     int bx = (nPixels + blockDim.x - 1) / blockDim.x;
     int by = nCurves < capY ? nCurves : capY;
@@ -68,7 +70,7 @@ static void launch(KernelFn kernel, int nCurves, int nPixels, int capY, double* 
     for (blockIdx.y = 0; blockIdx.y < gridDim.y; blockIdx.y++)
         for (blockIdx.x = 0; blockIdx.x < gridDim.x; blockIdx.x++)
             for (threadIdx.x = 0; threadIdx.x < blockDim.x; threadIdx.x++)
-                kernel(out, pts, xr, yr, nd, nRows, nCols, nCurves);
+                kernel(out, pts, px, py, nd, nPixels, nCurves);
 }
 
 int main() {
@@ -98,15 +100,36 @@ int main() {
             pts[i*nd + 2] = 0.2 + (rand() / (double)RAND_MAX) * 3;   // sigma strictly > 0
         for (auto& v : xr) v = (rand() / (double)RAND_MAX) * 10 - 5;
         for (auto& v : yr) v = (rand() / (double)RAND_MAX) * 10 - 5;
+        // every pixel of the lattice (row-major), and a random subset of them as the stimulated pixels
+        std::vector<double> px(nPix), py(nPix), sx, sy;
+        std::vector<int> kept;
+        for (int p = 0; p < nPix; p++) {
+            px[p] = xr[p % nCols];
+            py[p] = yr[p / nCols];
+            if (rand() % 3) { kept.push_back(p); sx.push_back(px[p]); sy.push_back(py[p]); }
+        }
+        int nKept = (int)kept.size();
 
         for (int k = 0; k < 4; k++) {
             for (int c = 0; c < 2; c++) {
                 std::vector<double> want(nCurves * nPix, -1.0), got(nCurves * nPix, -2.0);
                 old_kernel(terms[k], want.data(), pts.data(), xr.data(), yr.data(), nd, nRows, nCols, nCurves);
-                launch(kernels[k], nCurves, nPix, caps[c], got.data(), pts.data(), xr.data(), yr.data(), nd, nRows, nCols);
+                launch(kernels[k], nCurves, nPix, caps[c], got.data(), pts.data(), px.data(), py.data(), nd);
                 cases++;
                 if (memcmp(want.data(), got.data(), want.size() * sizeof(double)) != 0) {
                     printf("MISMATCH %s: rows=%d cols=%d curves=%d capY=%d\n",
+                           names[k], nRows, nCols, nCurves, caps[c]);
+                    fails++;
+                }
+                if (nKept == 0) continue;
+                std::vector<double> sub(nCurves * nKept, -3.0), want_sub(nCurves * nKept);
+                launch(kernels[k], nCurves, nKept, caps[c], sub.data(), pts.data(), sx.data(), sy.data(), nd);
+                for (int i = 0; i < nCurves; i++)
+                    for (int j = 0; j < nKept; j++)
+                        want_sub[i * nKept + j] = want[i * nPix + kept[j]];
+                cases++;
+                if (memcmp(want_sub.data(), sub.data(), sub.size() * sizeof(double)) != 0) {
+                    printf("MISMATCH %s (stimulated pixels): rows=%d cols=%d curves=%d capY=%d\n",
                            names[k], nRows, nCols, nCurves, caps[c]);
                     fails++;
                 }
