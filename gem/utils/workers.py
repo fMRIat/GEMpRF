@@ -22,6 +22,7 @@ import threading
 from gem.utils.cpu_budget import BLAS_THREAD_VARIABLES
 
 ENV_WORKER, ENV_SHARED, INPUTS, PIDS = "GEM_WORKER", "GEM_SHARED_DIR", "inputs.json", "pids.json"
+SINGLE = 75     # exit code of a worker that leaves its inputs to the parent, as they need one process (leave_to_parent)
 
 
 def worker():
@@ -76,6 +77,12 @@ def alive(k):
         return _running(_pids(os.environ[ENV_SHARED])[k])
     except (OSError, ValueError):
         return True
+
+
+def leave_to_parent(reason):
+    """End this worker with exit code SINGLE: its inputs run in the parent, in one process (gem.utils.host_store)."""
+    print(f"Leaving the inputs to one process: {reason}", flush=True)
+    sys.exit(SINGLE)
 
 
 def remove_stale(root="/dev/shm"):

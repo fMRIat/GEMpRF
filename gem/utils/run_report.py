@@ -122,8 +122,11 @@ class RunReport:
         if workers.worker():
             lines.append(f"Worker:    {workers.worker()[0]} of {workers.worker()[1]}")
         if self.worker_exit_codes is not None:
-            lines += [f"Workers:   {len(self.worker_exit_codes)}, exit codes {self.worker_exit_codes}; their analyses are in "
-                      f"their own reports (gem_run_report_*_worker<k>.txt), the analyses below are those left by a failed one"]
+            left = (f"they left every input to this process (exit code {workers.SINGLE}: a host store fits in its memory, "
+                    f"not in shared memory)" if all(c == workers.SINGLE for c in self.worker_exit_codes) else
+                    "their analyses are in their own reports (gem_run_report_*_worker<k>.txt), the analyses below are "
+                    "those left by a failed one")
+            lines += [f"Workers:   {len(self.worker_exit_codes)}, exit codes {self.worker_exit_codes}; {left}"]
         lines += [
             "",
             "Summary",
@@ -209,7 +212,7 @@ class RunReport:
             Logger.print_green_message(summary, print_file_name=False)
 
         for k, code in enumerate(self.worker_exit_codes or []):
-            if code:
+            if code and code != workers.SINGLE:
                 Logger.print_red_message(f"Worker {k} exited with code {code} (its output: the [w{k}] lines); this process "
                                          f"ran the inputs it left without a result", print_file_name=False)
         report_filepath = self.write()

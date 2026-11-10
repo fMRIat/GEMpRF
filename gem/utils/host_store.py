@@ -47,7 +47,9 @@ def host_store(name, shape, dtypes, fill):
     a worker it is the file ``name`` in GEM_SHARED_DIR, mapped read-only: the first worker there chooses the dtype (by
     the available memory and the free space there) and creates it, every worker fills its own share and marks it done,
     and the last one puts it in place. A share whose worker has died (or died before it got there) is filled by one of
-    the others, so none waits for ever."""
+    the others, so none waits for ever. If it fits in one process's memory but not there (coimbra24 DN, 2026-11-10:
+    123 GB in float32, /dev/shm 135 GB), every worker leaves its inputs to the parent, which runs them in one process:
+    without the store a worker would synthesize the signals for every batch, hours per input."""
     shared = os.environ.get(workers.ENV_SHARED)
     if not shared:
         dtype = _fitting_dtype(shape, dtypes, MEMORY_SHARE * available_host_memory())
@@ -59,13 +61,18 @@ def host_store(name, shape, dtypes, fill):
     path, (own, count) = os.path.join(shared, name), workers.worker()
     part, done = path + ".part.npy", lambda share: f"{path}.done{share}"
     with _locked(path):
-        if not any(os.path.exists(path + end) for end in (".npy", ".none", ".part.npy")):
-            budget = min(MEMORY_SHARE * available_host_memory(), shutil.disk_usage(shared).free)
-            dtype = _fitting_dtype(shape, dtypes, budget)
-            if dtype is None:
-                open(path + ".none", "w").close()
-            else:
+        if not any(os.path.exists(path + end) for end in (".npy", ".none", ".single", ".part.npy")):
+            memory = MEMORY_SHARE * available_host_memory()
+            dtype = _fitting_dtype(shape, dtypes, min(memory, shutil.disk_usage(shared).free))
+            if dtype is not None:
                 np.lib.format.open_memmap(part, mode="w+", dtype=dtype, shape=shape).flush()   # (tmpfs: no pages yet)
+            else:
+                # ".single": one process would keep it in its own memory, which the size of /dev/shm does not limit
+                open(path + (".none" if _fitting_dtype(shape, dtypes, memory) is None else ".single"), "w").close()
+    if os.path.exists(path + ".single"):
+        workers.leave_to_parent(f"{name} ({np.prod(shape, dtype=float) * np.dtype(dtypes[-1]).itemsize / 1e9:.1f} GB in "
+                                f"{np.dtype(dtypes[-1]).name}) does not fit in {shared} "
+                                f"({shutil.disk_usage(shared).free / 1e9:.1f} GB free) but in one process's memory")
     if os.path.exists(path + ".none"):
         return None
     mine = [own]

@@ -106,6 +106,21 @@ def test_shared_store_that_does_not_fit_is_none_for_everyone(monkeypatch, tmp_pa
     assert not calls
 
 
+def test_store_that_fits_one_process_but_not_shared_memory_leaves_the_inputs_to_the_parent(monkeypatch, tmp_path):
+    monkeypatch.setenv(workers.ENV_SHARED, str(tmp_path))
+    monkeypatch.setattr(hs, "available_host_memory", lambda: 1 << 30)
+    monkeypatch.setattr(hs.shutil, "disk_usage", lambda path: SimpleNamespace(free=100))   # a full /dev/shm
+    calls = []
+    fill = lambda array, *share: calls.append(share)                           # noqa: E731
+    for k in range(2):
+        monkeypatch.setenv(workers.ENV_WORKER, f"{k}/2")
+        with pytest.raises(SystemExit) as leave:
+            hs.host_store("s", (10, 10), (np.float64, np.float32), fill)
+        assert leave.value.code == workers.SINGLE
+        monkeypatch.setattr(hs, "available_host_memory", lambda: 100)          # a later worker sees the decision
+    assert not calls
+
+
 def test_worker_alive_reads_the_process_state(monkeypatch, tmp_path):
     import json
     import subprocess
@@ -192,9 +207,10 @@ def test_a_worker_takes_its_own_gpu(monkeypatch):
         assert os.environ["CUDA_VISIBLE_DEVICES"] == gpu
 
 
-def test_inputs_left_by_failed_workers_run_in_the_parent(monkeypatch):
-    """Workers that exit with an error (here: stand-ins that fit nothing) leave their inputs to the parent, which fits
-    them over all its GPUs and records the workers' exit codes."""
+@pytest.mark.parametrize("code", [1, workers.SINGLE])
+def test_inputs_left_by_failed_workers_run_in_the_parent(monkeypatch, code):
+    """Workers that exit with an error, or leave their inputs to one process (here: stand-ins that fit nothing), leave
+    their inputs to the parent, which fits them over all its GPUs and records the workers' exit codes."""
     cupy = pytest.importorskip("cupy")
     try:
         cupy.cuda.runtime.getDeviceCount()
@@ -204,8 +220,8 @@ def test_inputs_left_by_failed_workers_run_in_the_parent(monkeypatch):
     from sim import fixtures
 
     calls = []
-    monkeypatch.setattr(workers, "run_workers", lambda config, n, inputs: calls.append(list(inputs)) or [1] * n)
-    out = os.path.join(HERE, "temp", "workers_failed")
+    monkeypatch.setattr(workers, "run_workers", lambda config, n, inputs: calls.append(list(inputs)) or [code] * n)
+    out = os.path.join(HERE, "temp", f"workers_failed_{code}")
     shutil.rmtree(out, ignore_errors=True)
     fixtures.main([out, "--model", "gaussian_2d", "--suite", "quick", "--seed", "3", "--gpus",
                    os.environ.get("GEM_SIM_GPUS", "0"), "--workers", "2"])
@@ -213,7 +229,8 @@ def test_inputs_left_by_failed_workers_run_in_the_parent(monkeypatch):
     results = glob.glob(os.path.join(out, "results", "*_estimates.h5"))
     assert len(calls) == 1 and len(calls[0]) >= 2 and len(results) == len(calls[0])
     report = open(glob.glob(os.path.join(out, "results", "gem_run_report_*.txt"))[0]).read()
-    assert "Workers:   2, exit codes [1, 1]" in report and f"completed    : {len(results)}" in report
+    assert f"Workers:   2, exit codes [{code}, {code}]" in report and f"completed    : {len(results)}" in report
+    assert ("they left every input to this process" in report) == (code == workers.SINGLE)
 
 
 def test_two_workers_write_the_estimates_of_one_process():

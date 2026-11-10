@@ -1102,9 +1102,12 @@ class GEMpRFAnalysis:
                 kept_pairs = [pair for pair in kept_pairs if not ResultFileWriter.result_exists(pair[1])]
                 if not kept_pairs:
                     return
-                # e.g. a model that fits on the GPUs together but not on one (coimbra24 CSS before 2026-11-10)
-                Logger.print_red_message(f"Workers exited with {report.worker_exit_codes}: the {len(kept_pairs)} inputs without "
-                                         f"a result run in this process, over all its GPUs", print_file_name=False)
+                if all(code == workers.SINGLE for code in report.worker_exit_codes):
+                    Logger.print_yellow_message(f"The {len(kept_pairs)} inputs run in this process, over all its GPUs: a host "
+                                                f"store fits in its memory, not in shared memory", print_file_name=False)
+                else:   # e.g. a model that fits on the GPUs together but not on one (coimbra24 CSS before 2026-11-10)
+                    Logger.print_red_message(f"Workers exited with {report.worker_exit_codes}: the {len(kept_pairs)} inputs "
+                                             f"without a result run in this process, over all its GPUs", print_file_name=False)
         measured_data_list = [pair[0] for pair in kept_pairs]
         result_filepaths_list = [pair[1] for pair in kept_pairs]
         if report.num_skipped and len(measured_data_list) == 0:
