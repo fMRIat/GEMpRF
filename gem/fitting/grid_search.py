@@ -62,6 +62,22 @@ def _device():
     return cp.cuda.Device(ggm.get_instance().default_gpu_id)
 
 
+def on_default_gpu(a):
+    """``a`` on the default GPU: itself if it is there, else a copy that is complete when this returns. A copy from
+    another GPU is queued on the default GPU's stream, which waits neither for the work that wrote ``a`` on its own GPU
+    nor stops that GPU's memory pool from handing ``a``'s memory out again once it is released; so wait for both
+    (2 GPUs in one process, 2026-11-10: the DoG setup's gathers of its pair terms left the next cudaFree hanging, not so
+    with CUDA_LAUNCH_BLOCKING=1)."""
+    if a.device.id == ggm.get_instance().default_gpu_id:
+        return a
+    with a.device:
+        cp.cuda.get_current_stream().synchronize()
+    with _device():
+        out = cp.array(a)
+        cp.cuda.get_current_stream().synchronize()
+    return out
+
+
 def _keep_better(best, win, val, arg):
     better = val > best                                          # ties keep the earlier column, as argmax does
     return cp.where(better, val, best), cp.where(better, arg, win)
@@ -157,8 +173,7 @@ def batch_fetcher(batches):
                 if a < z:
                     with cp.cuda.Device(b.device.id):
                         part = cp.ascontiguousarray(b[:, a - starts[k]:z - starts[k]])
-                    with _device():
-                        parts.append(cp.array(part))                   # a copy only across devices
+                    parts.append(on_default_gpu(part))
             with _device():
                 return parts[0] if len(parts) == 1 else cp.concatenate(parts, axis=1)
         from gem.fitting.derivatives import take_columns

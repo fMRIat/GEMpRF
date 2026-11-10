@@ -60,14 +60,8 @@ from gem.utils.stimulus_timing import validate_stimulus_timing
 from gem.utils.phase_timer import PhaseTimer
 from gem.utils.gem_h5_file_handler import H5FileManager
 from gem.signals.hrf_generator import spm_hrf_compat
-
-def available_host_memory():
-    """Bytes of host memory available to a new allocation (Linux MemAvailable: free plus reclaimable cache)."""
-    try:
-        with open("/proc/meminfo") as f:
-            return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable:"))
-    except (OSError, StopIteration):
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+from gem.utils.host_store import available_host_memory
+from gem.utils import workers
 
 
 class GEMpRFAnalysis:
@@ -295,23 +289,21 @@ class GEMpRFAnalysis:
                                                    cfg=cfg, derivatives=False)
         seed = OneAmplitudeFit(seed_space, gaussian, S, None, O_gpu, stimulus, cfg)
         source = OnDemandSignals(segments, O_gpu, stimulus, cfg)
-        # The model's signals in host memory if they take at most 3/4 of the available memory; "auto" stores float32
-        # where float64 does not fit (coimbra24 on 252 GB: elliptical 63 GB in float64, DN 267 GB -> 134 GB float32).
-        # Runs started at the same moment both see the memory free.
-        mode, available = cfg.staged_search.get("host_cache", "auto"), available_host_memory()
-        values = int(source.starts[-1]) * O_gpu.shape[0]
+        # The model's signals in host memory (gem.utils.host_store: at most 3/4 of the available memory, one copy shared
+        # by the workers); "auto" stores float32 where float64 does not fit (coimbra24 on 252 GB: elliptical 63 GB in
+        # float64, DN 267 GB -> 134 GB float32). Runs started at the same moment both see the memory free.
+        mode, t0 = cfg.staged_search.get("host_cache", "auto"), time.time()
         dtypes = {"auto": (np.float64, np.float32), "float32": (np.float32,), "off": ()}[mode]
-        dtype = next((d for d in dtypes if values * np.dtype(d).itemsize <= 0.75 * available), None)
-        if dtype is not None:
-            t0 = time.time()
-            source = HostCachedSignals(source, dtype=dtype)
-            Logger.print_green_message(f"Staged search: {int(source.host.shape[0])} model signals cached in host memory "
-                                       f"({np.dtype(dtype).name}, {source.host.nbytes / 1e9:.1f} GB, {time.time() - t0:.0f} s)",
+        cached = HostCachedSignals.build(source, dtypes) if dtypes else None
+        if cached is not None:
+            Logger.print_green_message(f"Staged search: {len(cached.host)} model signals cached in host memory "
+                                       f"({cached.host.dtype.name}, {cached.host.nbytes / 1e9:.1f} GB, {time.time() - t0:.0f} s)",
                                        print_file_name=False)
+            source = cached
         else:
             Logger.print_green_message(f"Staged search: model signals synthesized per batch (host cache {mode}: "
-                                       f"{values * 4 / 1e9:.1f} GB in float32, {available / 1e9:.1f} GB available)",
-                                       print_file_name=False)
+                                       f"{int(source.starts[-1]) * O_gpu.shape[0] * 4 / 1e9:.1f} GB in float32, "
+                                       f"{available_host_memory() / 1e9:.1f} GB available)", print_file_name=False)
         derivatives = cls.derivative_source(cfg, segments, O_gpu, stimulus) if with_derivatives else None
         if prf_model.linear_amplitudes == 1:
             inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, O_gpu, stimulus, cfg, source=source)
@@ -328,14 +320,13 @@ class GEMpRFAnalysis:
         source = OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
         if cfg.refine_derivatives != "host":
             return source
-        size = 8 * int(source.starts[-1]) * O_gpu.shape[0] * max(model.num_dimensions for model, _ in segments)
-        available = available_host_memory()
-        if size > 0.75 * available:
-            Logger.print_red_message(f"Derivative signals synthesized per batch: {size / 1e9:.1f} GB do not fit in host memory "
-                                     f"({available / 1e9:.1f} GB available)", print_file_name=False)
-            return source
         t0 = time.time()
-        cached = HostCachedDerivatives(source)
+        cached = HostCachedDerivatives.build(source)
+        if cached is None:
+            size = 8 * int(source.starts[-1]) * O_gpu.shape[0] * max(model.num_dimensions for model, _ in segments)
+            Logger.print_red_message(f"Derivative signals synthesized per batch: {size / 1e9:.1f} GB do not fit in host memory "
+                                     f"({available_host_memory() / 1e9:.1f} GB available)", print_file_name=False)
+            return source
         Logger.print_green_message(f"Derivative signals cached in host memory ({cached.host.nbytes / 1e9:.1f} GB, "
                                    f"{time.time() - t0:.0f} s)", print_file_name=False)
         return cached
@@ -1097,8 +1088,23 @@ class GEMpRFAnalysis:
         # data info
         measured_data_list, result_filepaths_list = cls.get_single_run_data_files_info(cfg)
 
-        # skip inputs whose result already exists (in either hdf5 or json form)
-        kept_pairs = cls._filter_existing_results(cfg, list(zip(measured_data_list, result_filepaths_list)), lambda pair: pair[1], report)
+        # skip inputs whose result already exists (in either hdf5 or json form); a worker takes its share of the inputs
+        # its parent found to do (gem.utils.workers), which already left out the existing results
+        pairs = list(zip(measured_data_list, result_filepaths_list))
+        if workers.worker():
+            kept_pairs = workers.share(pairs, key=lambda pair: str(pair[0]))
+        else:
+            kept_pairs = cls._filter_existing_results(cfg, pairs, lambda pair: pair[1], report)
+            n = workers.count(cfg, len(kept_pairs))
+            if n > 1:
+                Logger.print_green_message(f"{len(kept_pairs)} inputs over {n} workers, one per GPU", print_file_name=False)
+                report.worker_exit_codes = workers.run_workers(report.config_filepath, n, [pair[0] for pair in kept_pairs])
+                kept_pairs = [pair for pair in kept_pairs if not ResultFileWriter.result_exists(pair[1])]
+                if not kept_pairs:
+                    return
+                # e.g. a model that fits on the GPUs together but not on one (coimbra24 CSS before 2026-11-10)
+                Logger.print_red_message(f"Workers exited with {report.worker_exit_codes}: the {len(kept_pairs)} inputs without "
+                                         f"a result run in this process, over all its GPUs", print_file_name=False)
         measured_data_list = [pair[0] for pair in kept_pairs]
         result_filepaths_list = [pair[1] for pair in kept_pairs]
         if report.num_skipped and len(measured_data_list) == 0:

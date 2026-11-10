@@ -35,8 +35,10 @@ def available_cpus():
 
 
 def thread_budget():
-    """Threads one analysis may use. At least 1, whatever the machine looks like."""
-    return max(1, int(available_cpus() * CPU_FRACTION))
+    """Threads one analysis may use, shared by its workers (GEM_WORKER=k/n, gem.utils.workers; read here directly, as
+    this runs before the package is importable). At least 1, whatever the machine looks like."""
+    workers = int(os.environ.get("GEM_WORKER", "0/1").split("/")[1])
+    return max(1, int(available_cpus() * CPU_FRACTION) // max(1, workers))
 
 
 # Read once when the library loads; setting them later is ignored but never an error.

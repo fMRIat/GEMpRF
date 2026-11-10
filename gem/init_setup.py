@@ -30,6 +30,7 @@ from gem.utils.logger import Logger
 from gem.utils.gem_h5_file_handler import H5FileManager
 from gem.utils.run_report import RunReport
 from gem.utils.cpu_budget import apply_numba_thread_budget, available_cpus
+from gem.utils import workers
 
 # gemprf wrapper import
 from gemprf import __version__
@@ -71,6 +72,9 @@ def manage_gpus(cfg, max_available_gpus):
     if not all(0 <= gpu_id < max_available_gpus for gpu_id in user_specified_gpus_list):
         raise ValueError(f"GPU IDs must be in range [0, {max_available_gpus - 1}].")
 
+    # a worker (gem.utils.workers) runs on its own one of the configured GPUs
+    if workers.worker():
+        user_specified_gpus_list = [user_specified_gpus_list[workers.worker()[0] % len(user_specified_gpus_list)]]
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, user_specified_gpus_list))
 
 
@@ -135,12 +139,13 @@ def run_selected_program(selected_program, config_filepath):
         with open(config_filepath, "rb") as config_file:
             config_contents = config_file.read()
 
-        # "false" backs up the existing results dir; "true"/"skip" leave it in place
-        if os.path.exists(result_dir) and cfg.overwrite_mode == "false":
-            shutil.move(result_dir, f'{result_dir}_backup-{datetime.datetime.now():%Y%m%d-%H%M%S}')
-        os.makedirs(result_dir, exist_ok=True)
-        with open(os.path.join(result_dir, config_basename), "wb") as archived_config:
-            archived_config.write(config_contents)
+        # "false" backs up the existing results dir; "true"/"skip" leave it in place (a worker's parent did both)
+        if not workers.worker():
+            if os.path.exists(result_dir) and cfg.overwrite_mode == "false":
+                shutil.move(result_dir, f'{result_dir}_backup-{datetime.datetime.now():%Y%m%d-%H%M%S}')
+            os.makedirs(result_dir, exist_ok=True)
+            with open(os.path.join(result_dir, config_basename), "wb") as archived_config:
+                archived_config.write(config_contents)
         cfg.result_dir = result_dir
 
     # selected pRF model, its grid centres (unless given in the optional-params file) and its grid
@@ -164,7 +169,7 @@ def run_selected_program(selected_program, config_filepath):
     # The run tag keeps concurrent runs' debug files apart: several configs are routinely pointed at
     # one results_anaylsis_id, and a shared debug file means an HDF5 lock collision that used to
     # abort one of them during setup.
-    run_tag = os.path.splitext(os.path.basename(config_filepath))[0] if config_filepath else None
+    run_tag = os.path.splitext(os.path.basename(config_filepath))[0] + workers.suffix() if config_filepath else None
     _ = GemWriteToFile(result_dir = result_dir, debugging_enabled=cfg.write_debug_info, run_tag=run_tag) # initialize the GemWriteToFile singleton instance
     GemWriteToFile.get_instance().write_array_to_h5(prf_space.multi_dim_points_cpu, variable_path=['model', 'prf_grid'], append_to_existing_variable=False)
 

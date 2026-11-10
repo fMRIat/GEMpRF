@@ -14,6 +14,7 @@ import datetime
 import traceback
 
 from gem.utils.logger import Logger
+from gem.utils import workers
 
 
 class RunReport:
@@ -31,6 +32,7 @@ class RunReport:
         self.setup_timings = {}   # phase name -> seconds, for the once-per-run work before any file
         self.phase_totals = {}    # phase name -> seconds, summed over every analysis (debug runs only)
         self.oom_retries = []     # list of (input_desc, old_batch_size, new_batch_size)
+        self.worker_exit_codes = None  # the workers' exit codes, if this run handed its inputs to them
 
     # Readable names for the setup phases, in the order they run.
     SETUP_PHASE_LABELS = (
@@ -116,6 +118,13 @@ class RunReport:
             f"Started:   {self.start_time:%Y-%m-%d %H:%M:%S}",
             f"Duration:  {duration}",
             f"Run type:  {self.run_type}",
+        ]
+        if workers.worker():
+            lines.append(f"Worker:    {workers.worker()[0]} of {workers.worker()[1]}")
+        if self.worker_exit_codes is not None:
+            lines += [f"Workers:   {len(self.worker_exit_codes)}, exit codes {self.worker_exit_codes}; their analyses are in "
+                      f"their own reports (gem_run_report_*_worker<k>.txt), the analyses below are those left by a failed one"]
+        lines += [
             "",
             "Summary",
             "-------",
@@ -199,6 +208,10 @@ class RunReport:
         else:
             Logger.print_green_message(summary, print_file_name=False)
 
+        for k, code in enumerate(self.worker_exit_codes or []):
+            if code:
+                Logger.print_red_message(f"Worker {k} exited with code {code} (its output: the [w{k}] lines); this process "
+                                         f"ran the inputs it left without a result", print_file_name=False)
         report_filepath = self.write()
         if report_filepath is not None:
             Logger.print_blue_message(f"Run report written to: {report_filepath}", print_file_name=False)
@@ -208,7 +221,7 @@ class RunReport:
         """Write the report to the results directory. Never raises."""
         try:
             os.makedirs(self.result_dir, exist_ok=True)
-            filename = f"gem_run_report_{self.start_time:%Y%m%d-%H%M%S}.txt"
+            filename = f"gem_run_report_{self.start_time:%Y%m%d-%H%M%S}{workers.suffix()}.txt"
             report_filepath = os.path.join(self.result_dir, filename)
             with open(report_filepath, "w", encoding="utf-8") as f:
                 f.write(self.render())

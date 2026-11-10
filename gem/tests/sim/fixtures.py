@@ -103,7 +103,7 @@ def write_nifti(path, data, tr):
 
 
 def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
-                 min_coverage=None, derivatives=None, staged=None, host_cache="auto"):
+                 min_coverage=None, derivatives=None, staged=None, host_cache="auto", workers="1"):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
@@ -150,6 +150,7 @@ def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches,
     root.find(".//measured_data/batches").text = str(batches)
 
     gpu = root.find(".//gpu")
+    gpu.set("workers", str(workers))
     gpu.find("default_gpu").text = str(gpus[0])
     extra = gpu.find("additional_available_gpus")
     for g in extra.findall("gpu"):
@@ -241,6 +242,8 @@ def main(argv=None):
     ap.add_argument("--host-cache", default="auto", choices=["auto", "float32", "off"],
                     help="staged search: the model's signals cached in host memory (off: synthesized per batch)")
     ap.add_argument("--only", default=None, help="comma-separated set names to keep, e.g. on_grid")
+    ap.add_argument("--workers", default="1",
+                    help="config gpu/@workers (gem.utils.workers); default 1: one process, whatever --gpus lists")
     args = ap.parse_args(argv)
 
     out_dir = os.path.abspath(args.out_dir)
@@ -279,7 +282,7 @@ def main(argv=None):
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
                            trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives,
-                           staged=args.staged, host_cache=args.host_cache)
+                           staged=args.staged, host_cache=args.host_cache, workers=args.workers)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

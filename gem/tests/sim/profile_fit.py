@@ -486,6 +486,8 @@ def main(argv=None):
         ap.error("a config is needed unless --bench")
 
     import gem
+    from gem.utils import workers
+    workers.count = lambda cfg, inputs: 1             # the profile is of this process: no workers, whatever the config
     global PROF
     PROF = Profile(sync=not args.plain)
     instrument_phases(args.vertices, args.batch_size)

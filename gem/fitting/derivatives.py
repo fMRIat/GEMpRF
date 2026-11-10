@@ -21,9 +21,11 @@ import numpy as np
 import cupy as cp
 import cupyx
 
-from gem.fitting.grid_search import dots
+from gem.fitting.grid_search import dots, on_default_gpu
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
+from gem.utils.cpu_budget import thread_budget
+from gem.utils.host_store import host_store
 
 
 def take_columns(batches, cols):
@@ -37,7 +39,7 @@ def take_columns(batches, cols):
             sel = np.flatnonzero(batch == b)
             with cp.cuda.Device(batches[b].device.id):
                 part = batches[b][:, cp.asarray(cols[sel] - starts[b])]
-            out[:, cp.asarray(sel)] = cp.array(part)          # cp.array copies across devices
+            out[:, cp.asarray(sel)] = on_default_gpu(part)
     return out
 
 
@@ -97,7 +99,8 @@ class _PinnedGather:
     from there (coimbra24 elliptical, 2026-11-10: the single-threaded gather and the pageable copy were 12 of an input's
     24 s of staged search; bench: 3.4 -> 7M rows/s, 5.4 -> 11.8 GB/s)."""
 
-    def __init__(self, threads=8):
+    def __init__(self, threads=None):
+        threads = threads or min(8, thread_budget())
         self.threads, self.pool, self.buffer = threads, ThreadPoolExecutor(threads), None
 
     def columns(self, host, cols):
@@ -115,26 +118,37 @@ class _PinnedGather:
             return cp.ascontiguousarray(device.T, dtype=cp.float64)
 
 
+def _fill(host, source, chunk, share, count):
+    """The columns of ``source`` in every ``count``-th chunk from the ``share``-th on into ``host``: (n, T) from its
+    signals (T, c), or (d, n, T) from its d derivative arrays."""
+    n = host.shape[-2]
+    for start in range(share * chunk, n, count * chunk):
+        parts = source.signals(np.arange(start, min(start + chunk, n)))
+        for k, part in enumerate(parts if host.ndim == 3 else [parts]):
+            (host[k] if host.ndim == 3 else host)[start:start + part.shape[1]] = cp.asnumpy(part.T)
+
+
 class HostCachedSignals:
-    """The signals s' of every column of an on-demand source, synthesized once at setup and kept in host memory, so
-    that ``signals(cols)`` gathers them instead of synthesizing them again for every batch of every input.
+    """The signals s' of every column of an on-demand source, synthesized once at setup and kept in host memory
+    (gem.utils.host_store: shared by the workers), so that ``signals(cols)`` gathers them instead of synthesizing them
+    again for every batch of every input; ``build`` returns None if they do not fit.
 
     On real data the staged windows of a hemisphere's vertices cover much of the model's grid: coimbra24's elliptical
     run (2026-11-08) synthesized 28M candidates per input from a 45.5M-point grid, 829 s per input. Host memory, as the
-    model's full grid usually does not fit on the GPUs (there: 63 GB). ``dtype`` float32 halves the memory; the
-    signals are rounded to it and returned as float64. That is enough to pick the grid winner, not for the fine fit
-    on DN's flat score surface (GPU 2026-11-08: noise-free truths moved by up to 0.04 deg), so ``exact`` -- the
-    source the fine fit reads its neighbours from -- is then the per-batch synthesis."""
+    model's full grid usually does not fit on the GPUs (there: 63 GB). float32 (the first of ``dtypes`` that fits)
+    halves the memory; the signals are rounded to it and returned as float64. That is enough to pick the grid winner,
+    not for the fine fit on DN's flat score surface (GPU 2026-11-08: noise-free truths moved by up to 0.04 deg), so
+    ``exact`` -- the source the fine fit reads its neighbours from -- is then the per-batch synthesis."""
 
-    def __init__(self, source, dtype=np.float64, chunk=1 << 20):
-        n = int(source.starts[-1])
-        self.exact = self if np.dtype(dtype) == np.float64 else source
-        self.host, self.gather = None, _PinnedGather()
-        for start in range(0, n, chunk):
-            part = cp.asnumpy(source.signals(np.arange(start, min(start + chunk, n))).T)    # (columns, T)
-            if self.host is None:
-                self.host = np.empty((n, part.shape[1]), dtype=dtype)
-            self.host[start:start + len(part)] = part
+    def __init__(self, source, host):
+        self.host, self.gather = host, _PinnedGather()
+        self.exact = self if host.dtype == np.float64 else source
+
+    @classmethod
+    def build(cls, source, dtypes=(np.float64,), chunk=1 << 20):
+        shape = (int(source.starts[-1]), source.O.shape[0])
+        host = host_store(f"signals_{shape[0]}x{shape[1]}", shape, dtypes, lambda h, *share: _fill(h, source, chunk, *share))
+        return None if host is None else cls(source, host)
 
     def signals(self, cols):
         return self.gather.columns(self.host, cols)
@@ -150,18 +164,19 @@ class OnDemandDerivatives(_OnDemand):
 
 class HostCachedDerivatives:
     """The derivative signals ds'/dtheta of every grid column, synthesized once at setup and kept in host memory
-    (float64), so that the fine fit gathers its neighbours' columns instead of synthesizing them for every input
-    (config refine_fitting/@derivatives="host"; coimbra24 CSS, 2026-11-10: 20 s of an input's 39 s, 47 GB)."""
+    (float64; gem.utils.host_store: shared by the workers), so that the fine fit gathers its neighbours' columns
+    instead of synthesizing them for every input (config refine_fitting/@derivatives="host"; coimbra24 CSS, 2026-11-10:
+    20 s of an input's 39 s, 47 GB); ``build`` returns None if they do not fit."""
 
-    def __init__(self, source, chunk=1 << 19):
-        n = int(source.starts[-1])
-        self.host, self.gather = None, _PinnedGather()
-        for start in range(0, n, chunk):
-            parts = [cp.asnumpy(d.T) for d in source.signals(np.arange(start, min(start + chunk, n)))]   # (columns, T)
-            if self.host is None:
-                self.host = np.empty((len(parts), n, parts[0].shape[1]))
-            for k, part in enumerate(parts):
-                self.host[k, start:start + len(part)] = part
+    def __init__(self, host):
+        self.host, self.gather = host, _PinnedGather()
+
+    @classmethod
+    def build(cls, source, chunk=1 << 19):
+        shape = (max(model.num_dimensions for model, _ in source.segments), int(source.starts[-1]), source.O.shape[0])
+        host = host_store("derivatives_" + "x".join(map(str, shape)), shape, (np.float64,),
+                          lambda h, *share: _fill(h, source, chunk, *share))
+        return None if host is None else cls(host)
 
     def signals(self, cols):
         return [self.gather.columns(h, cols) for h in self.host]

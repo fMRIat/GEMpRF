@@ -21,7 +21,7 @@ import cupy as cp
 
 from gem.core import two_amplitudes
 from gem.core._xp import array_namespace
-from gem.fitting.grid_search import BLOCK_BYTES, PairPlan, batch_fetcher, dots, refine_bytes_per_vertex, two_amplitude_search
+from gem.fitting.grid_search import BLOCK_BYTES, PairPlan, batch_fetcher, dots, on_default_gpu, refine_bytes_per_vertex, two_amplitude_search
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
@@ -189,6 +189,6 @@ class TwoAmplitudeFit:
     def _unit_signals(self, model, points):
         batches = SignalSynthesizer.compute_signals_batches(np.ascontiguousarray(points), None, model, self.stimulus, None, cfg=self.cfg)
         with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-            raw = self.O @ cp.concatenate([cp.array(b) for b in batches], axis=0).T
+            raw = self.O @ cp.concatenate([on_default_gpu(b) for b in batches], axis=0).T
             norm = cp.sqrt(cp.sum(raw ** 2, axis=0))
             return raw / norm, norm

@@ -282,7 +282,7 @@ class SignalSynthesizer:
         """
         # initialize
         #...S_prime_batches
-        S_prime_batches = []
+        S_prime_batches, num_theta_params, orthonormalized_derivatives_signals_batches_list = [], 0, None
         #...the orthonormalized derivatives signals list
         if dS_dtheta_rm_batches_list is not None:
             num_theta_params = len(dS_dtheta_rm_batches_list)
@@ -303,7 +303,13 @@ class SignalSynthesizer:
                 else: # i.e. we have only one signal
                     S_star_S_star_invroot_gpu = ((S_star_columnmajor_gpu ** 2).sum()) ** (-1/2)
                 
-                S_prime_columnmajor_gpu = S_star_columnmajor_gpu * S_star_S_star_invroot_gpu # normalized, orthogonalized Signals        
+                # normalized, orthogonalized signals; in place where no derivative reads S* below: one grid-sized array
+                # less at the peak (coimbra24 CSS, 2026-11-10: S*, S' and S'^2 were 3 x 11.7 GB on a 32 GB GPU)
+                if num_theta_params:
+                    S_prime_columnmajor_gpu = S_star_columnmajor_gpu * S_star_S_star_invroot_gpu
+                else:
+                    S_star_columnmajor_gpu *= S_star_S_star_invroot_gpu
+                    S_prime_columnmajor_gpu = S_star_columnmajor_gpu
 
                 # NOTE: due to numerical instability, some signals do not normalize to 1, and have values much greater than 1. We need to set all values of these signals to infinity
                 # ...find columns in S_prime_columnmajor_gpu, whose Norm is not close to 1

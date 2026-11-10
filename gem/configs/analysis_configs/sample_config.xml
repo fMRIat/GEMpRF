@@ -126,8 +126,11 @@
     <batches>500</batches>
   </measured_data>
 
-  <!-- GPU configuration -->
-  <gpu>
+  <!-- GPU configuration.
+       workers: individual runs with several GPUs and inputs run one worker process per GPU, each over every n-th
+       input, with one copy of the host-memory stores shared between them in /dev/shm. "auto" (default): one per GPU
+       listed here; a number caps them; "1" keeps everything in one process, its signals spread over the GPUs. -->
+  <gpu workers="auto">
 
     <!-- Default GPU -->
     <default_gpu>0</default_gpu>
