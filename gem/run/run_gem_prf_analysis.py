@@ -739,10 +739,22 @@ class GEMpRFAnalysis:
             by_index = np.argsort(index, kind="stable")
             records.update(vertex_index=index[by_index].astype(np.int32), reason=records["reason"][by_index],
                            refined_params=records["refined_params"][by_index])
+        params = cls.undefined_to_nan(prf_model, params, fit_extras)
         output = prf_model.to_output(params)
         extra_outputs = {name: output[:, col] for col, name in enumerate(prf_model.output_columns) if col >= 3}
         extra_outputs.update(fit_extras)
         return params, r2, stats, records, extra_outputs
+
+    @classmethod
+    def undefined_to_nan(cls, prf_model, params, fit_extras):
+        """The model's ``second_amplitude_columns`` set to NaN where the second amplitude is 0: those parameters then
+        have no effect on the fit, and the value the fine fit stopped at means nothing."""
+        ratio = fit_extras.get(prf_model.amplitude_ratio_output)
+        if not prf_model.second_amplitude_columns or ratio is None:
+            return params
+        params = np.array(params, dtype=np.float64)
+        params[np.ix_(np.asarray(ratio) == 0, list(prf_model.second_amplitude_columns))] = np.nan
+        return params
 
     ##########################################################---------------------------------RUN---------------------------------################################################
     @classmethod

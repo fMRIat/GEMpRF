@@ -52,6 +52,17 @@ def test_each_dog_point_maps_to_its_centre_and_surround_basis_columns():
     assert np.array_equal(B[c], D[:, [0, 1, 2]]) and np.array_equal(B[s], D[:, [0, 1, 3]])
 
 
+def test_the_surround_size_is_nan_where_there_is_no_surround():
+    """With a surround amplitude of 0 the surround size has no effect on the fit: written as NaN, the rest unchanged."""
+    from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
+    params = np.array([[1.0, 2.0, 0.5, 4.0], [0.0, 1.0, 1.0, 6.0], [3.0, 0.0, 2.0, 9.0]])
+    ratio = np.array([-0.1, 0.0, -0.0])
+    out = GEMpRFAnalysis.undefined_to_nan(_model(), params, {"surround_amplitude_ratio": ratio})
+    assert np.array_equal(out[:, :3], params[:, :3])
+    assert out[0, 3] == 4.0 and np.isnan(out[1:, 3]).all()
+    assert params[1, 3] == 6.0                                              # the input is not modified
+
+
 def test_dog_fixtures_write_a_dog_config():
     from gem.configs.config_manager import ConfigurationWrapper as cfg
     from sim import fixtures

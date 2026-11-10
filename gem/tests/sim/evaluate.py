@@ -172,8 +172,10 @@ R2_FLAGS = (-1.0, -2.0)
 def feasibility(model, est, n):
     """Count estimates that are not physically valid; every count should be 0."""
     out = {}
+    # the DoG's surround size is NaN by design where its amplitude is 0 (no surround: undefined)
+    undefined = {"sigma2": est["surround_amplitude_ratio"][:n] == 0} if model == "dog" else {}
     for name in ESTIMATE_FIELDS[model].values():
-        out[f"nonfinite_{name}"] = int(np.count_nonzero(~np.isfinite(est[name][:n])))
+        out[f"nonfinite_{name}"] = int(np.count_nonzero(~np.isfinite(est[name][:n]) & ~undefined.get(name, False)))
     sizes = ["sigmaMajor"] + (["sigma2"] if model in ("dog", "dn") else []) + (["sigmaMinor"] if model == "elliptical_gaussian" else [])
     out["size_not_positive"] = int(sum(np.count_nonzero(est[k][:n] <= 0) for k in sizes))
     r2 = est["R2"][:n]

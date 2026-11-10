@@ -38,6 +38,9 @@ class PRFModel(metaclass=abc.ABCMeta):
     second_sign = None
     #: results field for the second / first amplitude ratio (two-amplitude models)
     amplitude_ratio_output = None
+    #: parameter columns that shape only the second regressor: undefined where its fitted amplitude is 0 (the sign rule
+    #: fell back to the first regressor alone), so they are written as NaN there
+    second_amplitude_columns = ()
     #: False for a model without derived derivatives: no derivative signals, the fine fit uses the score values alone
     has_derivatives = True
     #: True for a model that may use the staged search (config staged_search; gem.fitting.staged_fit): its first extra

@@ -20,6 +20,9 @@ class PRFDoGModel(PRFGaussianModel):
     linear_amplitudes = 2
     second_sign = -1                                   # the surround is suppressive
     amplitude_ratio_output = "surround_amplitude_ratio"
+    #: without a surround the surround size has no effect: any value fits the same (coimbra24 2026-11-10: 689 vertices
+    #: whose written sigma_surround moved within a grid step with unchanged R^2)
+    second_amplitude_columns = (3,)
     #: per regressor (centre, surround): the signal models' derivative (x, y, sigma) behind each parameter
     #: (x, y, sigma_c, sigma_s); None where the parameter does not move that regressor
     regressor_derivatives = ((0, 1, 2, None), (0, 1, None, 2))
