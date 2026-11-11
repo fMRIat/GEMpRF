@@ -22,7 +22,6 @@ import cupy as cp
 import cupyx
 
 from gem.fitting.grid_search import dots, on_default_gpu
-from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 from gem.utils.cpu_budget import thread_budget
 from gem.utils.host_store import host_store
@@ -55,9 +54,10 @@ class PrecomputedDerivatives:
 
 
 class _OnDemand:
-    def __init__(self, segments, O_gpu, stimulus, cfg):
-        """``segments``: the fit's signal models [(model, space)]; the signal columns run over them in order."""
-        self.segments, self.O, self.stimulus, self.cfg = segments, O_gpu, stimulus, cfg
+    def __init__(self, segments, runs, cfg):
+        """``segments``: the fit's signal models [(model, space)]; the signal columns run over them in order.
+        ``runs``: gem.signals.runs.Runs (several for a concatenated block: the signals stacked)."""
+        self.segments, self.runs, self.cfg = segments, runs, cfg
         self.starts = np.cumsum([0] + [len(space.multi_dim_points_cpu) for _, space in segments])
 
     def _synthesize(self, cols, derivatives):
@@ -73,8 +73,7 @@ class _OnDemand:
             points = np.ascontiguousarray(space.multi_dim_points_cpu[cols[sel] - self.starts[k]])
             # the signal (needed to orthonormalize the derivatives) and every derivative in one pass over the chunks
             wrts = [None] + (list(range(model.num_dimensions)) if derivatives else [])
-            S, *dS = SignalSynthesizer.compute_signals_batches(points, None, model, self.stimulus, cfg=self.cfg, outputs=wrts)
-            S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, S, dS, release_inputs=True)
+            S_prime, *dS_prime = self.runs.orthonormalized(points, model, self.cfg, wrts, release_inputs=True)
             part = [take_columns(b, np.arange(len(sel))) for b in (dS_prime if derivatives else [S_prime])]
             with cp.cuda.Device(ggm.get_instance().default_gpu_id):
                 if out is None:
@@ -147,8 +146,8 @@ class HostCachedSignals:
     @classmethod
     def build(cls, source, dtypes=(np.float64,), chunk=1 << 20, signals=None):
         """From ``signals(cols)`` (default: synthesized by ``source``; precomputed batches: copied)."""
-        shape = (int(source.starts[-1]), source.O.shape[0])
-        host = host_store(f"signals_{shape[0]}x{shape[1]}", shape, dtypes,
+        shape = (int(source.starts[-1]), source.runs.T)
+        host = host_store(f"signals{source.runs.name}_{shape[0]}x{shape[1]}", shape, dtypes,
                           lambda h, *share: _fill(h, signals or source.signals, chunk, *share))
         return None if host is None else cls(source, host)
 
@@ -175,8 +174,8 @@ class HostCachedDerivatives:
 
     @classmethod
     def build(cls, source, chunk=1 << 19):
-        shape = (max(model.num_dimensions for model, _ in source.segments), int(source.starts[-1]), source.O.shape[0])
-        host = host_store("derivatives_" + "x".join(map(str, shape)), shape, (np.float64,),
+        shape = (max(model.num_dimensions for model, _ in source.segments), int(source.starts[-1]), source.runs.T)
+        host = host_store(f"derivatives{source.runs.name}_" + "x".join(map(str, shape)), shape, (np.float64,),
                           lambda h, *share: _fill(h, source.signals, chunk, *share))
         return None if host is None else cls(host)
 

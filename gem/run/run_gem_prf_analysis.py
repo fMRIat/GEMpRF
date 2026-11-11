@@ -29,21 +29,19 @@ import datetime
 from gem.model.prf_model import PRFModel
 from gem.model.prf_gaussian_model import PRFGaussianModel
 from gem.space.PRFSpace import PRFSpace
-from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
-from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
+from gem.fitting.one_amplitude_fit import OneAmplitudeFit
 from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
 from gem.fitting.grid_search import BLOCK_BYTES, batch_fetcher, search_precision
 from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals, HostCachedSignals, HostCachedDerivatives
 from gem.fitting.staged_fit import StagedFit
-from gem.analysis.prf_analysis import PRFAnalysis
 from gem.utils.hpc_cupy_utils import HpcUtils as gpu_utils
 from gem.utils import oom_retry
 from gem.signals.signal_synthesizer import SignalSynthesizer
+from gem.signals.runs import Runs
 from gem.model.prf_stimulus import Stimulus
 from gem.utils.logger import Logger
 from gem.utils.gem_write_to_file import GemWriteToFile
-from gem.analysis.prf_r2_variance_explain import R2
 from gem.data.observed_data import ObservedData, DataSource
 from gem.signals.orthogonalization_matrix import OrthoMatrix
 from gem.data.bids_handler import GemBidsHandler
@@ -154,14 +152,22 @@ class GEMpRFAnalysis:
         return stimulus
         
     @classmethod    
-    def compute_orthonormalized_signals(cls, O_gpu, prf_space : PRFSpace, prf_model : PRFModel, stimulus : Stimulus, cfg, stimulus_task_name : str = None, derivatives=True):
-        # model signals and, for the fine fit, their derivatives, in one pass over the grid
+    def compute_orthonormalized_signals(cls, runs, prf_space : PRFSpace, prf_model : PRFModel, cfg, derivatives=True):
+        """Orthonormalized signals of the whole grid and, for the fine fit, their derivatives, as column-major batches on
+        the GPUs; for a concatenated block (``runs``: gem.signals.runs.Runs) each run's, stacked."""
         thetas = list(range(prf_model.num_dimensions)) if cfg.refine_fitting_enabled and derivatives else []
+        if len(runs) > 1:
+            S_batches, *dS_batches_list = runs.orthonormalized(prf_space.multi_dim_points_cpu, prf_model, cfg,
+                                                               [None] + thetas, release_inputs=True)
+            GemWriteToFile.get_instance().write_array_to_h5(S_batches, variable_path=['model', '', 'orthonormalized_model_signals'], append_to_existing_variable=False)
+            return S_batches, dS_batches_list or None
+        stimulus, O_gpu = runs.stimuli[0], runs.Os[0]
+        # model signals and, for the fine fit, their derivatives, in one pass over the grid
         S_batches, *dS_dtheta_batches_list = SignalSynthesizer.compute_signals_batches(
             prf_multi_dim_points_cpu=prf_space.multi_dim_points_cpu, points_indices_mask=None, prf_model=prf_model,
             stimulus=stimulus, cfg=cfg, outputs=[None] + thetas)
 
-        subcat = f"{stimulus_task_name}" if stimulus_task_name is not None else ""
+        subcat = ""
         for theta_idx, dS_dtheta_batches in zip(thetas, dS_dtheta_batches_list):
             GemWriteToFile.get_instance().write_array_to_h5(dS_dtheta_batches, variable_path=[f'model', f'{subcat}', f'model_signals_derivative_d{theta_idx}'], append_to_existing_variable=False)
 
@@ -246,10 +252,6 @@ class GEMpRFAnalysis:
         
         return required_concatenations_info
 
-    @classmethod
-    def get_refined_signals_cpu(cls, refined_prf_params_XY : np.ndarray, prf_model : PRFModel, stimulus : Stimulus, cfg):
-        return model_signals_cpu(refined_prf_params_XY, prf_model, stimulus, cfg)
-
     #: Share of the GPUs' free memory that signals may take while they are built. At the peak the raw and the
     #: orthonormalized signals sit side by side (coimbra24 CSS, 2026-11-10: 11.7 GB of signals failed at 23.8 GB
     #: allocated on a 32 GB GPU, before their normalization in place); the rest is left to the fit.
@@ -291,9 +293,10 @@ class GEMpRFAnalysis:
         return out
 
     @classmethod
-    def build_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus):
-        """The model's fit (individual runs): its signals, its derivative signals and the scorer for its number of
-        linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit).
+    def build_fit(cls, cfg, runs, prf_space, prf_model):
+        """The model's fit for ``runs`` (gem.signals.runs.Runs: an individual run, or the runs of a concatenated block,
+        their signals stacked): its signals, its derivative signals and the scorer for its number of linear amplitudes
+        (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit).
 
         The signals sit on the GPUs where they fit, else in host memory (shared by the workers), from where the grid
         search reads them block by block; float32 with grid_search/@precision="float32". The derivatives (config
@@ -305,20 +308,19 @@ class GEMpRFAnalysis:
             Logger.print_blue_message(f"Fine fit from the neighbour scores alone, no derivative signals "
                                       f"(derivatives=\"auto\" for {prf_model.config_name})", print_file_name=False)
         if cfg.staged_search["enable"] and prf_model.stageable:
-            return cls.build_staged_fit(cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives)
+            return cls.build_staged_fit(cfg, runs, prf_space, prf_model, segments, with_derivatives)
         num_signals = sum(len(space.multi_dim_points_cpu) for _, space in segments)
-        signal_bytes, precision, t0 = 8 * num_signals * O_gpu.shape[0], search_precision(cfg), time.time()
+        signal_bytes, precision, t0 = 8 * num_signals * runs.T, search_precision(cfg), time.time()
         on_gpus = cls.fits_on_gpus(cfg, signal_bytes)
         d = max(model.num_dimensions for model, _ in segments)
         mode = cls.derivative_mode(cfg.refine_derivatives if with_derivatives else "none", on_gpus,
                                    lambda: cls.fits_on_gpus(cfg, (1 + d) * signal_bytes))
-        exact = OnDemandSignals(segments, O_gpu, stimulus, cfg)       # float64 signals, synthesized where asked for
+        exact = OnDemandSignals(segments, runs, cfg)                  # float64 signals, synthesized where asked for
         S_batches, dS_batches_list = None, None
         if on_gpus:
             S_batches = []
             for model, space in segments:
-                S, dS = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=space, prf_model=model, stimulus=stimulus,
-                                                            cfg=cfg, derivatives=mode == "precomputed")
+                S, dS = cls.compute_orthonormalized_signals(runs, space, model, cfg, derivatives=mode == "precomputed")
                 S_batches += S
                 dS_batches_list = dS if dS_batches_list is None else [a + b for a, b in zip(dS_batches_list, dS)]
             del S, dS                                                 # (to_float32 releases the float64 batches)
@@ -345,13 +347,13 @@ class GEMpRFAnalysis:
         if mode == "precomputed":
             derivatives = PrecomputedDerivatives(dS_batches_list)
         elif mode in ("host", "on_demand"):
-            derivatives = cls.derivative_source(cfg, segments, O_gpu, stimulus, mode)
+            derivatives = cls.derivative_source(cfg, segments, runs, mode)
         if prf_model.linear_amplitudes == 1:
-            return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg, source=source)
-        return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg, source=source)
+            return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, runs, cfg, source=source)
+        return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, runs, cfg, source=source)
 
     @classmethod
-    def build_staged_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives):
+    def build_staged_fit(cls, cfg, runs, prf_space, prf_model, segments, with_derivatives):
         """The staged search (gem.fitting.staged_fit): a Gaussian fit over (the model's positions x its sizes) with
         precomputed signals seeds the model's fit, whose signals and derivatives are synthesized on demand."""
         gaussian = PRFGaussianModel(visual_field_radius=np.max(np.abs(prf_space.points_xy)))
@@ -362,11 +364,10 @@ class GEMpRFAnalysis:
         # steps, and widening the window to reach one blew a batch's candidates up to 49^4 (coimbra24 2026-11-08,
         # elliptical: 34.9 GB). Cut alike, the model keeps its point at the seed's (x, y, size): the isotropic ellipse,
         # DN at any sigma_n, CSS at n = 1 if on its grid (test_staged_search); otherwise StagedFit still widens.
-        cls.cut_low_coverage_grid_points(cfg, seed_space, gaussian, stimulus)
-        S, _ = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=seed_space, prf_model=gaussian, stimulus=stimulus,
-                                                   cfg=cfg, derivatives=False)
-        seed = OneAmplitudeFit(seed_space, gaussian, S, None, O_gpu, stimulus, cfg)
-        source = OnDemandSignals(segments, O_gpu, stimulus, cfg)
+        cls.cut_low_coverage_grid_points(cfg, seed_space, gaussian, runs.stimuli)
+        S, _ = cls.compute_orthonormalized_signals(runs, seed_space, gaussian, cfg, derivatives=False)
+        seed = OneAmplitudeFit(seed_space, gaussian, S, None, runs, cfg)
+        source = OnDemandSignals(segments, runs, cfg)
         # The model's signals in host memory (gem.utils.host_store: at most 3/4 of the available memory, one copy shared
         # by the workers); "auto" stores float32 where float64 does not fit (coimbra24 on 252 GB: elliptical 63 GB in
         # float64, DN 267 GB -> 134 GB float32). Runs started at the same moment both see the memory free.
@@ -380,28 +381,28 @@ class GEMpRFAnalysis:
             source = cached
         else:
             Logger.print_green_message(f"Staged search: model signals synthesized per batch (host cache {mode}: "
-                                       f"{int(source.starts[-1]) * O_gpu.shape[0] * 4 / 1e9:.1f} GB in float32, "
+                                       f"{int(source.starts[-1]) * runs.T * 4 / 1e9:.1f} GB in float32, "
                                        f"{available_host_memory() / 1e9:.1f} GB available)", print_file_name=False)
-        derivatives = cls.derivative_source(cfg, segments, O_gpu, stimulus) if with_derivatives else None
+        derivatives = cls.derivative_source(cfg, segments, runs) if with_derivatives else None
         if prf_model.linear_amplitudes == 1:
-            inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, O_gpu, stimulus, cfg, source=source)
+            inner = OneAmplitudeFit(prf_space, prf_model, None, derivatives, runs, cfg, source=source)
         else:
-            inner = TwoAmplitudeFit(prf_space, prf_model, segments, None, derivatives, O_gpu, stimulus, cfg, source=source)
+            inner = TwoAmplitudeFit(prf_space, prf_model, segments, None, derivatives, runs, cfg, source=source)
         Logger.print_green_message(f"Staged search: Gaussian grid of {len(seed_space.multi_dim_points_cpu)} points, then the "
                                    f"{prf_model.config_name} grid within +-{cfg.staged_search['window_steps']} steps", print_file_name=False)
         return StagedFit(inner, seed, prf_space, cfg.staged_search["window_steps"])
 
     @classmethod
-    def derivative_source(cls, cfg, segments, O_gpu, stimulus, mode=None):
+    def derivative_source(cls, cfg, segments, runs, mode=None):
         """The fine fit's derivative signals synthesized per batch, or (``mode``, default the config's derivatives:
         "host" or "auto") once into host memory if they take at most 3/4 of the available memory."""
-        source = OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
+        source = OnDemandDerivatives(segments, runs, cfg)
         if (mode or cfg.refine_derivatives) not in ("host", "auto"):
             return source
         t0 = time.time()
         cached = HostCachedDerivatives.build(source)
         if cached is None:
-            size = 8 * int(source.starts[-1]) * O_gpu.shape[0] * max(model.num_dimensions for model, _ in segments)
+            size = 8 * int(source.starts[-1]) * runs.T * max(model.num_dimensions for model, _ in segments)
             Logger.print_red_message(f"Derivative signals synthesized per batch: {size / 1e9:.1f} GB do not fit in host memory "
                                      f"({available_host_memory() / 1e9:.1f} GB available)", print_file_name=False)
             return source
@@ -731,11 +732,21 @@ class GEMpRFAnalysis:
         return Y_signals_cpu
 
     @classmethod
-    def get_pRF_estimations(cls, cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis, measured_data_filepath, timer=None, batch_size_override=None):
-        """Grid search, fine fit, fallback and R^2 for one input, the same steps for every model; the model's fit
+    def _load_runs_data(cls, runs, filepaths):
+        """(frames, vertices) measured timecourses of the input files of ``runs`` (one per run), each checked against
+        its run's stimulus, stacked in time (a concatenated block: gem.signals.runs)."""
+        parts = [cls._load_measured_data(stimulus, path) for stimulus, path in zip(runs.stimuli, filepaths)]
+        if len({part.shape[1] for part in parts}) > 1:
+            raise ValueError(f"the concatenated inputs have different numbers of vertices: "
+                             + ", ".join(f"{os.path.basename(p)}: {part.shape[1]}" for p, part in zip(filepaths, parts)))
+        return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+    @classmethod
+    def get_pRF_estimations(cls, cfg, prf_space, prf_model, fit, runs, filepaths, timer=None, batch_size_override=None):
+        """Grid search, fine fit, fallback and R^2 for one input -- an individual run's file, or a concatenated block's
+        files (``runs`` and ``filepaths`` in the same order) -- the same steps for every model; the model's fit
         (build_fit) supplies the score. Returns (estimates (V, d), R^2 (V, 1), fallback stats, fallback records,
         extra outputs: the output columns beyond x, y, sigma and the fit's own, e.g. a DoG amplitude ratio)."""
-        fit = prf_analysis.fit
         timer = timer if timer is not None else PhaseTimer(enabled=False)
         grid_steps = prf_space.get_grid_steps()
         grid_bounds = cls.grid_bounds(prf_space, prf_model)  # trust region: limits and local steps
@@ -744,7 +755,7 @@ class GEMpRFAnalysis:
         fb_parts = ([], [], [])
         params_parts, r2_parts, extra_parts = [], [], []
 
-        Y_signals_cpu = cls._load_measured_data(stimulus, measured_data_filepath)
+        Y_signals_cpu = cls._load_runs_data(runs, filepaths)
         total_y_signals = Y_signals_cpu.shape[1]
         batch_size = cls.get_y_batch_size(cfg, total_y_signals, fit.bytes_per_vertex, override=batch_size_override,
                                           reserved_bytes=4 * BLOCK_BYTES)
@@ -850,353 +861,154 @@ class GEMpRFAnalysis:
         return kept
 
     @classmethod
+    def _inputs_to_do(cls, cfg, report, items, key, result_of):
+        """The items (individual inputs or concatenated blocks) this process analyses; None if the workers did them.
+
+        Without the existing results (config overwrite "skip"); with several GPUs, one worker per GPU (gem.utils.workers)
+        takes every n-th item by ``key(item)`` (a string) -- a worker returns its share, the parent the items the workers
+        left without a result (``result_of(item)``: its result file)."""
+        if workers.worker():
+            return workers.share(items, key=key)
+        kept = cls._filter_existing_results(cfg, items, result_of, report)
+        n = workers.count(cfg, len(kept))
+        if n > 1:
+            Logger.print_green_message(f"{len(kept)} inputs over {n} workers, one per GPU", print_file_name=False)
+            report.worker_exit_codes = workers.run_workers(report.config_filepath, n, [key(item) for item in kept])
+            kept = [item for item in kept if not ResultFileWriter.result_exists(result_of(item))]
+            if not kept:
+                return None
+            if all(code == workers.SINGLE for code in report.worker_exit_codes):
+                Logger.print_yellow_message(f"The {len(kept)} inputs run in this process, over all its GPUs: a host "
+                                            f"store fits in its memory, not in shared memory", print_file_name=False)
+            else:   # e.g. a model that fits on the GPUs together but not on one (coimbra24 CSS before 2026-11-10)
+                Logger.print_red_message(f"Workers exited with {report.worker_exit_codes}: the {len(kept)} inputs "
+                                         f"without a result run in this process, over all its GPUs", print_file_name=False)
+        return kept
+
+    @classmethod
+    def _anything_to_do(cls, report, items):
+        if items is None:
+            return False
+        if not items:
+            if report.num_skipped:
+                Logger.print_green_message("All results already exist. Nothing to do.", print_file_name=False)
+            else:
+                Logger.print_red_message("No data files found. Please check the specified paths in your XML configuration "
+                                         "file. Aborting now...", print_file_name=False)
+            return False
+        return True
+
+    @classmethod
+    def _analyse(cls, cfg, prf_model, prf_space, fit, runs, filepaths, result_filepath, run_type, stimulus_filepath,
+                 report, label):
+        """One input -- an individual run's file, or a concatenated block's files (one per run of ``runs``) -- fitted,
+        written to ``result_filepath`` and entered in the run report under ``label``."""
+        start_time = time.time()
+        try:
+            for path in filepaths:
+                if not os.path.exists(path):
+                    raise InputFileMissingError(f"Input source file does not exist: {path}")
+            timer = PhaseTimer(enabled=cfg.write_debug_info)
+            params, r2, stats, records, extra_outputs = cls._run_with_oom_retry(
+                lambda batch_size_override: cls.get_pRF_estimations(cfg, prf_space, prf_model, fit, runs, filepaths, timer=timer,
+                                                                    batch_size_override=batch_size_override),
+                input_desc=label, default_gpu_id=ggm.get_instance().default_gpu_id, report=report)
+            # NOTE: to store the refined timecourses too, re-add the per-batch accumulation of valid_refined_S_cpu in
+            # get_pRF_estimations() and pass it as modelpred=.
+            _t_write = time.time()
+            # ResultFileWriter is deliberately numpy-only (it must not import anything that pulls in cupy), and these
+            # come back on the device whenever the refinement ran on the GPU.
+            params_xy = prf_model.to_output_xy_sigma(cp.asnumpy(params))
+            coverage = cls.compute_stimulus_coverage(params_xy, runs.stimuli)
+            ResultFileWriter.write(
+                filepath=result_filepath,
+                params_xy=params_xy,
+                r2=cp.asnumpy(r2),
+                cfg=cfg,
+                input_filepaths=list(filepaths),
+                stimulus_filepath=stimulus_filepath,
+                run_type=run_type,
+                duration_sec=time.time() - start_time,
+                grid_steps=prf_model.output_grid_steps(prf_space.get_grid_steps()),
+                grid_fallback_records=records,
+                extra_params={**extra_outputs, **({} if coverage is None else {"stimulus_coverage": coverage})},
+            )
+            timer.add("result write", time.time() - _t_write)
+            timer.report()
+            report.add_phase_timings(timer.totals)
+        except Exception as exc:
+            Logger.print_red_message(f"Analysis FAILED for {label}: {exc}", print_file_name=False)
+            report.add_failed(label, exc)
+            return
+        Logger.print_green_message(f"Results written to file: {result_filepath}", print_file_name=False)
+        iteration_time = time.time() - start_time
+        report.add_completed(label, iteration_time)
+        if cfg.refine_fitting_enabled:
+            report.add_grid_fallback(label, stats)
+        print(f"Time taken for this analysis: {iteration_time}\n")
+
+    @classmethod
+    def _log_grid_steps(cls, prf_space, prf_model, cfg):
+        if cfg.refine_fitting_enabled:
+            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.fit_columns, prf_space.get_grid_steps()))
+                                        + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
+
+    @classmethod
+    def _orthogonalization_matrix(cls, cfg, stimulus):
+        frames = stimulus.NumFrames if not stimulus.HighTemporalResolutionEnabled else stimulus.NumFramesDownsampled
+        return OrthoMatrix(nDCT=cfg.nDCT, num_frame_stimulus=frames).get_orthogonalization_matrix()
+
+    @classmethod
     def concatenated_run(cls, cfg, prf_model, prf_space, report):
-        if prf_model.linear_amplitudes != 1 or prf_model.nonlinear_before_hrf:
-            raise NotImplementedError(f"the {cfg.pRF_model_details['model']} model supports individual runs only (concatenated runs: not yet)")
-        # cfg = GEMpRFAnalysis.load_config(config_filepath=config_filepath) # load default config
-        default_gpu_id = ggm.get_instance().default_gpu_id
-        refinefit_on_gpu = cfg.is_refinefit_on_gpu & cfg.refine_fitting_enabled
-        
-        # data info
-        required_concatenations_info = cls.get_concatenated_runs_data_files_info(cfg)
-
-        # skip concatenations whose result already exists (in either hdf5 or json form)
-        required_concatenations_info = cls._filter_existing_results(cfg, required_concatenations_info, lambda info: info.concatenation_result_filepath, report)
-        if report.num_skipped and len(required_concatenations_info) == 0:
-            Logger.print_green_message("All results already exist. Nothing to do.", print_file_name=False)
+        """Concatenated blocks (config BIDS/@run_type="concatenated"): a block's runs -- each with its own stimulus and
+        orthogonalization matrix -- fitted together, their signals and data stacked in time (gem.signals.runs), with the
+        same fits, searches, signal stores and workers as individual runs. Blocks of the same tasks share one fit."""
+        blocks = cls._inputs_to_do(cfg, report, cls.get_concatenated_runs_data_files_info(cfg),
+                                   key=lambda block: block.concatenation_result_filepath,
+                                   result_of=lambda block: block.concatenation_result_filepath)
+        if not cls._anything_to_do(report, blocks):
             return
 
-        if len(required_concatenations_info) == 0:
-            Logger.print_red_message("No data files found. Please check the specified paths in your XML configuration file. Aborting now...", print_file_name=False)
-            return
-
-        # dictionary to hold all the stimulus-task specific data
-        task_specific_data_dict = {}
-        class TaskSpecificData:
-            def __init__(self, stimulus, O_gpu, prf_analysis):
-                self.stimulus = stimulus
-                self.O_gpu = O_gpu
-                self.prf_analysis = prf_analysis
+        def tasks_of(block):
+            return tuple(item.get("task") for item in block.input_data_info_to_be_concatenated)
 
         # every task's stimulus first: the grid cut counts a pixel if any of the runs stimulates it
         stimuli = {}
-        for concatenate_block_info in required_concatenations_info:
-            for single_stimulus_info in concatenate_block_info.all_stimuli_info:
-                if single_stimulus_info.stimulus_task not in stimuli:
-                    stimuli[single_stimulus_info.stimulus_task] = GEMpRFAnalysis.load_stimulus(cfg, single_stimulus_info)
+        for block in blocks:
+            for info in block.all_stimuli_info:
+                if info.stimulus_task not in stimuli:
+                    stimuli[info.stimulus_task] = cls.load_stimulus(cfg, info)
         cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, list(stimuli.values()))
+        Os = {task: cls._orthogonalization_matrix(cfg, stimulus) for task, stimulus in stimuli.items()}
+        cls._log_grid_steps(prf_space, prf_model, cfg)
 
-        # NOTE: Compute TASK-SPECIFIC data, such as Stimulus, O_gpu, and Prediction signals (and their derivatives) for each stimulus
-        for concatenate_block_info in required_concatenations_info:
-            # NOTE: ----------------- STIMULUS SPECIFIC VARIABLES: load all the required stimulus for each participating input data in the concatenation
-            for single_stimulus_info in concatenate_block_info.all_stimuli_info:
-                stimulus_task_name = single_stimulus_info.stimulus_task 
-                if stimulus_task_name not in task_specific_data_dict: 
-                    task_specific_stimulus = stimuli[stimulus_task_name]
-                    #...get Orthogonalization matrix
-                    # NOTE: use the correct stimulus as the number of frames could be different!!!!!!!!!!!!!!
-                    ortho_matrix_dim = task_specific_stimulus.NumFrames if (not task_specific_stimulus.HighTemporalResolutionEnabled) else task_specific_stimulus.NumFramesDownsampled
-                    ortho_matrix = OrthoMatrix(nDCT=cfg.nDCT, num_frame_stimulus=ortho_matrix_dim) 
-                    O_gpu = ortho_matrix.get_orthogonalization_matrix()
-                    GemWriteToFile.get_instance().write_array_to_h5(O_gpu, variable_path=[f'model', f'{stimulus_task_name}', 'orthogonalization_matrix'], append_to_existing_variable=False)
-
-                    prf_analysis = PRFAnalysis(prf_space=prf_space, stimulus=task_specific_stimulus) # to hold all the information about this analysis run,  # NOTE: PRFAnalysis class will be helpful for the concatenation runs, where you can store the results with different stimulus in corresponding objects (i.e. prf_analysis)                              
-                    prf_analysis.orthonormalized_S_batches, prf_analysis.orthonormalized_dS_dtheta_batches_list = cls.compute_orthonormalized_signals(O_gpu=O_gpu, 
-                                                                                                                                                prf_space= prf_space, 
-                                                                                                                                                prf_model= prf_model, 
-                                                                                                                                                stimulus= task_specific_stimulus,
-                                                                                                                                                cfg = cfg,
-                                                                                                                                                stimulus_task_name=stimulus_task_name) 
-
-                    # add to dictionary
-                    task_specific_data = TaskSpecificData(task_specific_stimulus, O_gpu, prf_analysis)
-                    task_specific_data_dict[stimulus_task_name] = task_specific_data
-                    # task_specific_data_dict[stimulus_task] = (stimulus, O_gpu, prf_analysis)
-            
-        # Same as in individual_run: release the synthesis transients before the fit starts asking
-        # for its large contiguous error matrices.
-        gpu_utils.release_pool_on_all_devices()
-
-        # NOTE: Process each Concatenation Block
-        class YSignalsInfo:
-            def __init__(self, Y_signals_cpu, task_name):
-                self.Y_signals_cpu = Y_signals_cpu
-                self.task_name = task_name
-
-        # grid spacing used by the refined-fit -> grid fallback (verbose only)
-        grid_steps = prf_space.get_grid_steps()
-        if cfg.refine_fitting_enabled:
-            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.fit_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
-
-        counter = 0
-        for concatenate_block_info in required_concatenations_info:
-            counter += 1
-            start_time = time.time()
-            try:
-                timer = PhaseTimer(enabled=cfg.write_debug_info)
-                block_fallback_stats = cls._run_with_oom_retry(
-                    lambda batch_size_override: cls._process_concatenation_block(
-                        cfg, prf_model, prf_space, concatenate_block_info, task_specific_data_dict,
-                        refinefit_on_gpu, default_gpu_id, YSignalsInfo,
-                        counter, len(required_concatenations_info), start_time, timer=timer,
-                        batch_size_override=batch_size_override),
-                    input_desc=concatenate_block_info.concatenation_result_filepath,
-                    default_gpu_id=default_gpu_id, report=report)
-                timer.report()
-                report.add_phase_timings(timer.totals)
-            except Exception as exc:
-                Logger.print_red_message(f"Analysis FAILED for {concatenate_block_info.concatenation_result_filepath}: {exc}", print_file_name=False)
-                report.add_failed(concatenate_block_info.concatenation_result_filepath, exc)
-                continue
-
-            iteration_time = time.time() - start_time
-            report.add_completed(concatenate_block_info.concatenation_result_filepath, iteration_time)
-            if cfg.refine_fitting_enabled:
-                report.add_grid_fallback(concatenate_block_info.concatenation_result_filepath, block_fallback_stats)
-            print(f"Time taken for this analysis: {iteration_time}\n")
-
-        print ("All files processed...")
-
-    @classmethod
-    def _process_concatenation_block(cls, cfg, prf_model, prf_space, concatenate_block_info, task_specific_data_dict,
-                                     refinefit_on_gpu, default_gpu_id, YSignalsInfo,
-                                     counter, num_concatenation_blocks, start_time, timer=None,
-                                     batch_size_override=None):
-        """Run a single concatenation block. Raises on failure; the caller records it in the run report.
-
-        Returns ``(block_fallback_stats, block_fallback_records)``: the per-block grid-fallback stats
-        dict (how many vertices reverted to the grid point and why) and the per-vertex rejection
-        detail for the h5 /grid_fallback group. NOTE: the concatenated path deliberately does not
-        recompute the per-task error for validation (too costly across all stimuli), so the
-        parameter-based reasons (nan / too-far) are applied here before the model timecourses are
-        synthesised; the worse-error and zero-signal reasons are not evaluated on this path
-        (reported as 0).
-        """
-        estimate_parts, r2_parts = [], []
-        timer = timer if timer is not None else PhaseTimer(enabled=False)
-        grid_steps = prf_space.get_grid_steps()
-        block_fallback_stats = {key: 0 for key in cls.FALLBACK_STAT_KEYS}
-        # per-vertex rejection detail for the h5 /grid_fallback group (only flagged vertices)
-        fb_index_parts, fb_reason_parts, fb_refined_parts = [], [], []
-        # Collect Y-Signals
-        arr_Y_signals_cpu = []
-        num_concatenation_items = len(concatenate_block_info.filepaths_to_be_concatenated)
-        for concat_item_idx in range(num_concatenation_items):
-            input_data_filepath = concatenate_block_info.filepaths_to_be_concatenated[concat_item_idx]
-            task_name = concatenate_block_info.input_data_info_to_be_concatenated[concat_item_idx].get("task")
-            if not os.path.exists(input_data_filepath):
-                raise InputFileMissingError(f"Input source file does not exist: {input_data_filepath}")
-
-            Logger.print_green_message(f"Processing-{counter}/{num_concatenation_blocks} data file: {input_data_filepath}", print_file_name=False)
-            measured_data_filepath = input_data_filepath
-
-            # y-signals
-            y_data = ObservedData(data_source=DataSource.measured_data)
-            Y_signals_cpu = y_data.get_y_signals(measured_data_filepath)
-            # every concatenated item is fitted against its own task's stimulus, so each one has to
-            # be checked against that stimulus and its own input file
-            validate_stimulus_timing(task_specific_data_dict[task_name].stimulus, Y_signals_cpu.shape[0],
-                                     y_data.repetition_time, measured_data_filepath)
-            y_signals_info = YSignalsInfo(Y_signals_cpu, task_name)
-            arr_Y_signals_cpu.append(y_signals_info)
-            # arr_Y_signals_cpu.append((Y_signals_cpu, task_name))
-
-        ###################
-        # process Y-BATCHES
-        ###################               
-        # json_data = None   
-        total_y_signals = arr_Y_signals_cpu[0].Y_signals_cpu.shape[1]
-        error_matrix_bytes = len(prf_space.multi_dim_points_cpu) * 8 * (1.0 + 1.0 / max(1, int(gpu_utils.get_number_of_gpus())))
-        batch_size = cls.get_y_batch_size(cfg, total_y_signals, error_matrix_bytes,
-                                          override=batch_size_override)
-        for current_batch_idx in range(0, total_y_signals, batch_size):    
-            # go through all datasets and compute error terms for each run
-            # arr_e_cpu = None #cp.empty((num_runs, batch_size, num_signals)) #[]
-            # ...the runs are summed straight into one error matrix; the old code kept every run's
-            # matrix alive, stacked them (a full extra copy) and only then summed
-            concatenated_e = None
-            Y_signals_batch_gpu_list = []
-            for concat_item_idx in range(num_concatenation_items):                                
-                # current Y-BATCH, for current dataset
-                Y_signals_batch_gpu = ggm.get_instance().execute_cupy_func_on_default(cp.asarray, cupy_func_args=((arr_Y_signals_cpu[concat_item_idx].Y_signals_cpu)[:, current_batch_idx: current_batch_idx + batch_size],))                                        
-                Y_signals_batch_gpu_list.append(Y_signals_batch_gpu)            
-                Y_signals_batch_cpu = (arr_Y_signals_cpu[concat_item_idx].Y_signals_cpu)[:, current_batch_idx: current_batch_idx + batch_size]
-                num_Y_signals_in_batch = Y_signals_batch_cpu.shape[1] # this is just the number of Y-signals in the current batch, it is independent of the task-name
-                current_data_task = arr_Y_signals_cpu[concat_item_idx].task_name
-                with timer.phase("grid search"):
-                    concatenated_e = GridFit.compute_error_matrix(Y_signals_gpu=Y_signals_batch_gpu,
-                                                                  S_prime_cm_gpu_batches=task_specific_data_dict[current_data_task].prf_analysis.orthonormalized_S_batches,
-                                                                  out=concatenated_e,
-                                                                  accumulate=concatenated_e is not None)
-
-            # current Y-BATCH concatenated best fit.
-            # NOTE: the index array has to live on the same side as multi_dim_points_[cpu|gpu] below,
-            # so it follows isResultOnGPU -- not refinefit_on_gpu, which disagrees with it whenever
-            # refine fitting is switched off.
-            isResultOnGPU = ((cfg.is_refinefit_on_gpu & cfg.refine_fitting_enabled) | (not cfg.refine_fitting_enabled))
-            with cp.cuda.Device(default_gpu_id):
-                best_fit_proj = cp.nanargmax(concatenated_e, axis=1)
-            if not isResultOnGPU:
-                best_fit_proj = cp.asnumpy(best_fit_proj)
-
-            #  current Y-BATCH refine fit
-            refined_matching_results_XY = None
-            coarse_pRF_estimations = None
-            if cfg.refine_fitting_enabled:
-                # gather e at the neighbourhood of each winner, then release the full matrix before
-                # the derivative terms are evaluated into the same small shape
-                with timer.phase("neighbour columns"):
-                    neighbour_columns = RefineFit.get_neighbour_columns(prf_space, best_fit_proj)
-                with timer.phase("derivative gather"):
-                    e_neighbour_terms = GridFit.gather_neighbour_terms(concatenated_e, neighbour_columns)
-                    del concatenated_e
-
-                    de_neighbour_terms = None
-                    for concat_item_idx in range(num_concatenation_items):
-                        current_data_task = arr_Y_signals_cpu[concat_item_idx].task_name
-                        de_neighbour_terms = GridFit.accumulate_derivative_neighbour_terms(
-                            Y_signals_gpu=Y_signals_batch_gpu_list[concat_item_idx],
-                            dS_prime_dtheta_cm_gpu_batches_list=task_specific_data_dict[current_data_task].prf_analysis.orthonormalized_dS_dtheta_batches_list,
-                            neighbour_columns=neighbour_columns,
-                            out=de_neighbour_terms)
-
-                    refine_input_vecs = GridFit.build_refine_input_vectors(e_neighbour_terms, de_neighbour_terms, refinefit_on_gpu)
-                    del e_neighbour_terms, de_neighbour_terms
-
-                with timer.phase("refine solve"):
-                    refined_matching_results_XY = RefineFit.get_refined_fit_results(prf_space=prf_space,
-                                                                                    best_fit_proj=best_fit_proj,
-                                                                                    refine_input_vecs=refine_input_vecs,
-                                                                                    neighbour_columns=neighbour_columns)
-                del refine_input_vecs
-                # parameter-based fallback (nan / too-far) applied before signal synthesis,
-                # so reverted vertices get the correct grid-point timecourse below.
-                coarse_pRF_estimations = (prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_gpu)[isResultOnGPU][best_fit_proj]
-                refined_matching_results_XY = cls.apply_trust_region(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, cfg,
-                                                                     cls.grid_bounds(prf_space, prf_model))
-                refined_matching_results_XY, batch_fallback_stats, batch_fallback_records = cls.apply_grid_fallback(refined_matching_results_XY, coarse_pRF_estimations, grid_steps, prf_model=prf_model)
-                for key in block_fallback_stats:
-                    block_fallback_stats[key] += batch_fallback_stats[key]
-                # per-vertex rejection detail (nan / too-far only on this path; no zero-signal R2 here)
-                idx, rsn, ref = cls._select_fallback_records(batch_fallback_records, current_batch_idx)
-                if idx.size:
-                    fb_index_parts.append(idx)
-                    fb_reason_parts.append(rsn)
-                    fb_refined_parts.append(ref)
-            else:
-                coarse_pRF_estimations = (prf_space.multi_dim_points_cpu, prf_space.multi_dim_points_gpu)[isResultOnGPU][best_fit_proj]
-                block_fallback_stats["total"] += int(coarse_pRF_estimations.shape[0])
-                                        
-            # Refined-result validation is skipped here: it would require recomputing with every task's stimulus, which is expensive.
-            # # coarse_pRF_estimations = prf_space.multi_dim_points_cpu[best_fit_proj_cpu]
-            # # valid_refined_prf_points_XY_batch = GEMpRFAnalysis.get_valid_refined_data(refined_matching_results_XY, 
-            # #                                                                           Y_signals_gpu=Y_signals_batch_gpu, # NOTE: here we would need to pass the list of signals for all concatenated_item
-            # #                                                                           O_gpu=O_gpu, 
-            # #                                                                           prf_model=prf_model, 
-            # #                                                                           stimulus=stimulus,  # NOTE: here we would need to pass the list of stimuli required for each concatenated_item
-            # #                                                                           coarse_e_cpu=e_cpu, 
-            # #                                                                           best_fit_proj_cpu=best_fit_proj_cpu, 
-            # #                                                                           coarse_pRF_estimations=coarse_pRF_estimations)
-
-            # Final results 
-            valid_refined_prf_points_XY_batch = (coarse_pRF_estimations, refined_matching_results_XY)[cfg.refine_fitting_enabled]
-
-            valid_refined_S_cpu_batch_list = []
-            for concat_item_idx in range(num_concatenation_items):
-                stimulus_task_name = arr_Y_signals_cpu[concat_item_idx].task_name
-                task_specific_stimulus = task_specific_data_dict[stimulus_task_name].stimulus
-                valid_refined_S_cpu_batch = GEMpRFAnalysis.get_refined_signals_cpu(valid_refined_prf_points_XY_batch, prf_model, task_specific_stimulus, cfg)
-                valid_refined_S_cpu_batch_list.append(valid_refined_S_cpu_batch)
-
-            # current Y-BATCH compute concatenated R2        
-            numerators_gpu = cp.empty((num_concatenation_items, num_Y_signals_in_batch))
-            denominators_gpu = cp.empty((num_concatenation_items, num_Y_signals_in_batch))
-            # ...compute the numerator and denominator terms for each run's dataset individually using the above computed Refinement results. 
-            # ...The O_gpu signals depend on the Stimulus so, send the correct one !!!
-            for concat_item_idx in range(num_concatenation_items):
-                stimulus_task_name = arr_Y_signals_cpu[concat_item_idx].task_name
-                task_specific_stimulus = task_specific_data_dict[stimulus_task_name].stimulus
-                task_specific_O_gpu = task_specific_data_dict[stimulus_task_name].O_gpu
-                num_gpu, den_gpu = R2.get_r2_numerator_denominator_terms(Y_signals_batch_gpu_list[concat_item_idx], 
-                                                                         task_specific_O_gpu, 
-                                                                         valid_refined_prf_points_XY_batch, 
-                                                                         valid_refined_S_cpu_batch_list[concat_item_idx])
-                numerators_gpu[concat_item_idx] = num_gpu
-                denominators_gpu[concat_item_idx] = den_gpu
-
-            ## ...compute overall r2 for current Y-BATCH
-            r2_numerator_term = cp.sum(numerators_gpu, axis=0)
-            r2_inverse_term = (cp.sum(denominators_gpu, axis=0)) ** (-1)
-            r2_result_batch = cp.where(r2_numerator_term>0, 1 - r2_numerator_term * r2_inverse_term, r2_numerator_term) 
-            estimate_parts.append(np.asarray(cp.asnumpy(valid_refined_prf_points_XY_batch)))
-            r2_parts.append(np.asarray(cp.asnumpy(r2_result_batch)).ravel())
-
-            # print ("Refined fitting done...")
-
-        block_fallback_records = cls._finalize_fallback_records(fb_index_parts, fb_reason_parts, fb_refined_parts,
-                                                                num_params=int(np.asarray(grid_steps).shape[0]),
-                                                                param_columns=prf_model.fit_columns)
-
-        # Write the full results of the current concatenation block to file
-        block_params_xy = prf_model.to_output_xy_sigma(np.concatenate(estimate_parts, axis=0))
-        coverage = cls.compute_stimulus_coverage(block_params_xy, [d.stimulus for d in task_specific_data_dict.values()])
-        ResultFileWriter.write(
-            filepath=concatenate_block_info.concatenation_result_filepath,
-            params_xy=block_params_xy,
-            r2=np.concatenate(r2_parts),
-            cfg=cfg,
-            input_filepaths=concatenate_block_info.filepaths_to_be_concatenated,
-            stimulus_filepath=cfg.stimulus.get('directory', cfg.stimulus.get('filepath', '')),
-            run_type='concatenated',
-            duration_sec=time.time() - start_time,
-            grid_steps=prf_model.output_grid_steps(grid_steps),
-            grid_fallback_records=block_fallback_records,
-            extra_params=None if coverage is None else {"stimulus_coverage": coverage},
-        )
-
-        Logger.print_green_message(f"Results written to file: {concatenate_block_info.concatenation_result_filepath}", print_file_name=False)
-
-        return block_fallback_stats
+        blocks = sorted(blocks, key=tasks_of)            # one fit per combination of tasks, built once
+        fit, fit_tasks, runs = None, None, None
+        stimulus_filepath = cfg.stimulus.get('directory', cfg.stimulus.get('filepath', ''))
+        for i, block in enumerate(blocks, start=1):
+            if tasks_of(block) != fit_tasks:
+                fit, fit_tasks = None, tasks_of(block)      # the previous fit's signals released first
+                gpu_utils.release_pool_on_all_devices()
+                runs = Runs([stimuli[t] for t in fit_tasks], [Os[t] for t in fit_tasks], name="-" + "-".join(fit_tasks))
+                t0 = time.time()
+                fit = cls.build_fit(cfg, runs, prf_space, prf_model)
+                report.set_setup_timing(model_signals_sec=time.time() - t0)
+                gpu_utils.release_pool_on_all_devices()
+            Logger.print_green_message(f"Processing concatenated block ({i}/{len(blocks)}): "
+                                       + ", ".join(block.filepaths_to_be_concatenated), print_file_name=False)
+            cls._analyse(cfg, prf_model, prf_space, fit, runs, block.filepaths_to_be_concatenated,
+                         block.concatenation_result_filepath, 'concatenated', stimulus_filepath, report,
+                         label=block.concatenation_result_filepath)
+        print("All files processed...")
 
     @classmethod
     def individual_run(cls, cfg, prf_model, prf_space, report):
-        # time
-        start_time = time.time()
-
-        # data info
         measured_data_list, result_filepaths_list = cls.get_single_run_data_files_info(cfg)
-
-        # skip inputs whose result already exists (in either hdf5 or json form); a worker takes its share of the inputs
-        # its parent found to do (gem.utils.workers), which already left out the existing results
-        pairs = list(zip(measured_data_list, result_filepaths_list))
-        if workers.worker():
-            kept_pairs = workers.share(pairs, key=lambda pair: str(pair[0]))
-        else:
-            kept_pairs = cls._filter_existing_results(cfg, pairs, lambda pair: pair[1], report)
-            n = workers.count(cfg, len(kept_pairs))
-            if n > 1:
-                Logger.print_green_message(f"{len(kept_pairs)} inputs over {n} workers, one per GPU", print_file_name=False)
-                report.worker_exit_codes = workers.run_workers(report.config_filepath, n, [pair[0] for pair in kept_pairs])
-                kept_pairs = [pair for pair in kept_pairs if not ResultFileWriter.result_exists(pair[1])]
-                if not kept_pairs:
-                    return
-                if all(code == workers.SINGLE for code in report.worker_exit_codes):
-                    Logger.print_yellow_message(f"The {len(kept_pairs)} inputs run in this process, over all its GPUs: a host "
-                                                f"store fits in its memory, not in shared memory", print_file_name=False)
-                else:   # e.g. a model that fits on the GPUs together but not on one (coimbra24 CSS before 2026-11-10)
-                    Logger.print_red_message(f"Workers exited with {report.worker_exit_codes}: the {len(kept_pairs)} inputs "
-                                             f"without a result run in this process, over all its GPUs", print_file_name=False)
-        measured_data_list = [pair[0] for pair in kept_pairs]
-        result_filepaths_list = [pair[1] for pair in kept_pairs]
-        if report.num_skipped and len(measured_data_list) == 0:
-            Logger.print_green_message("All results already exist. Nothing to do.", print_file_name=False)
+        pairs = cls._inputs_to_do(cfg, report, list(zip(measured_data_list, result_filepaths_list)),
+                                  key=lambda pair: str(pair[0]), result_of=lambda pair: pair[1])
+        if not cls._anything_to_do(report, pairs):
             return
-
-        if len(measured_data_list) == 0:
-            Logger.print_red_message("No data files found. Please check the specified paths in your XML configuration file. Aborting now...", print_file_name=False)
-            return
-
-        GemWriteToFile.get_instance().write_array_to_h5(np.array(measured_data_list), variable_path=['input_data', 'measured_data_list'], append_to_existing_variable=False)
+        GemWriteToFile.get_instance().write_array_to_h5(np.array([pair[0] for pair in pairs]), variable_path=['input_data', 'measured_data_list'], append_to_existing_variable=False)
 
         # stimulus
         _t_stimulus = time.time()
@@ -1207,121 +1019,27 @@ class GEMpRFAnalysis:
         stimulus = GEMpRFAnalysis.load_stimulus(cfg, stimulus_info)
         report.set_setup_timing(stimulus_sec=time.time() - _t_stimulus)
         cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, stimulus)
-
-        #...get Orthogonalization matrix
-        ortho_matrix_dim = stimulus.NumFrames if (not stimulus.HighTemporalResolutionEnabled) else stimulus.NumFramesDownsampled
-        ortho_matrix = OrthoMatrix(nDCT=cfg.nDCT, num_frame_stimulus=ortho_matrix_dim)
-        O_gpu = ortho_matrix.get_orthogonalization_matrix() # (cp.eye(stim_frames)  - cp.dot(R_gpu, R_gpu.T))
+        O_gpu = cls._orthogonalization_matrix(cfg, stimulus)
         GemWriteToFile.get_instance().write_array_to_h5(O_gpu, variable_path=['model', 'orthogonalization_matrix'], append_to_existing_variable=False)
+        runs = Runs.single(stimulus, O_gpu)
 
-
-        #...compute Model Signals
+        # model signals
         _t_model_signals = time.time()
-        prf_analysis = PRFAnalysis(prf_space=prf_space, stimulus=stimulus)
-        prf_analysis.fit = cls.build_fit(cfg, O_gpu, prf_space, prf_model, stimulus)
+        fit = cls.build_fit(cfg, runs, prf_space, prf_model)
         report.set_setup_timing(model_signals_sec=time.time() - _t_model_signals)
         # Synthesis reserves far more pool than the fit keeps (a 15k model-curve chunk is 10.1 GiB at
         # 301x301). Give those blocks back now, or the pool holds ~98% of the card in fragments and
         # the first error matrix fails to allocate while free memory still reads in the tens of GB.
         gpu_utils.release_pool_on_all_devices()
         Logger.print_green_message("model signals computed...", print_file_name=False)
+        cls._log_grid_steps(prf_space, prf_model, cfg)
 
-        # # end time
-        # end_time = time.time()
-        # iteration_time = end_time - start_time     
-        # print(iteration_time)  
-        # iteration_times = []       
-        
-        # grid spacing used by the refined-fit -> grid fallback (verbose only)
-        grid_steps = prf_space.get_grid_steps()
-        if cfg.refine_fitting_enabled:
-            Logger.print_timing_message("Grid steps: " + ", ".join(f"{name}={step:.3f}" for name, step in zip(prf_model.fit_columns, grid_steps)) + f" (fallback threshold = {GEMpRFAnalysis.MAX_GRID_STEPS_AWAY}x)")
-
-        # pRF Estimations
-        file_processed_counter = 1
-        data_src = []
-        # data_idx = 0
-        # for i in range(10):
-        for data_idx in range(len(measured_data_list)):
-            measured_data_filepath = measured_data_list[data_idx]
-
-            # check if input file exists
-            if not os.path.exists(measured_data_filepath):
-                exc = InputFileMissingError(f"Input source file does not exist: {measured_data_filepath}")
-                Logger.print_red_message(str(exc), print_file_name=False)
-                report.add_failed(measured_data_filepath, exc)
-                file_processed_counter += 1
-                continue
-
-            start_time = time.time()
-            Logger.print_green_message(f"Processing file ({file_processed_counter}/{len(measured_data_list)}): {measured_data_filepath}", print_file_name=False)
-            file_processed_counter += 1
-
-            try:
-                timer = PhaseTimer(enabled=cfg.write_debug_info)
-                valid_refined_prf_points_XY, r2_results, grid_fallback_stats, grid_fallback_records, extra_outputs = GEMpRFAnalysis._run_with_oom_retry(
-                    lambda batch_size_override: cls.get_pRF_estimations(
-                        cfg, O_gpu, prf_space, prf_model, stimulus, prf_analysis,
-                        measured_data_filepath, timer=timer,
-                        batch_size_override=batch_size_override),
-                    input_desc=measured_data_filepath,
-                    default_gpu_id=ggm.get_instance().default_gpu_id, report=report)
-                # profiler.disable()
-                # stats = pstats.Stats(profiler, stream=profile_stream)
-                # stats.strip_dirs().sort_stats("cumulative").print_stats(20)  # Top 20 most time-consuming calls
-                # print(profile_stream.getvalue())
-
-
-                # write results to file.
-                # NOTE: to store the refined timecourses too, re-add the per-batch accumulation of
-                # valid_refined_S_cpu in get_pRF_estimations() and pass it as modelpred=.
-                _t_write = time.time()
-                # ResultFileWriter is deliberately numpy-only (it must not import anything that pulls
-                # in cupy), and these come back on the device whenever the refinement ran on the GPU.
-                params_xy_host = prf_model.to_output_xy_sigma(cp.asnumpy(valid_refined_prf_points_XY))
-                coverage = GEMpRFAnalysis.compute_stimulus_coverage(params_xy_host, stimulus)
-                ResultFileWriter.write(
-                    filepath=result_filepaths_list[data_idx],
-                    params_xy=params_xy_host,
-                    r2=cp.asnumpy(r2_results),
-                    cfg=cfg,
-                    input_filepaths=[measured_data_filepath],
-                    stimulus_filepath=os.path.join(stimulus_info.stimulus_dir, stimulus_info.stimulus_filename),
-                    run_type='individual',
-                    duration_sec=time.time() - start_time,
-                    grid_steps=prf_model.output_grid_steps(grid_steps),
-                    grid_fallback_records=grid_fallback_records,
-                    extra_params={**extra_outputs, **({} if coverage is None else {"stimulus_coverage": coverage})},
-                )
-                timer.add("result write", time.time() - _t_write)
-                timer.report()
-                report.add_phase_timings(timer.totals)
-            except Exception as exc:
-                Logger.print_red_message(f"Analysis FAILED for {measured_data_filepath}: {exc}", print_file_name=False)
-                report.add_failed(measured_data_filepath, exc)
-                continue
-
-            # information
-            Logger.print_green_message(f"Results written to file: {result_filepaths_list[data_idx]}", print_file_name=False)
-            data_src.append(measured_data_filepath)
-
-            # end time
-            end_time = time.time()
-            iteration_time = end_time - start_time
-            report.add_completed(measured_data_filepath, iteration_time)
-            if cfg.refine_fitting_enabled:
-                report.add_grid_fallback(measured_data_filepath, grid_fallback_stats)
-            # iteration_times.append(iteration_time)
-            print(f"Time taken for this analysis: {iteration_time}\n")
-
-            # write the time taken for each iteration
-            # csv_filepath = r"D:\results\gem-paper-simulated-data\analysis\05\BIDS\derivatives\time_records\v2_iteration_times_151x151x16.csv"
-            # csv_filepath = r"/ceph/mri.meduniwien.ac.at/projects/physics/fmri/data/tests/gem-paper-simulated-data/analysis/05/BIDS/derivatives/time_records/v2_iteration_times_151x151x16--RefinefitScipy.csv"
-            # df = pd.DataFrame({'DataSrc': data_src, 'Time (seconds)': iteration_times})
-            # df.to_csv(csv_filepath, index=False)
+        stimulus_filepath = os.path.join(stimulus_info.stimulus_dir, stimulus_info.stimulus_filename)
+        for i, (measured_data_filepath, result_filepath) in enumerate(pairs, start=1):
+            Logger.print_green_message(f"Processing file ({i}/{len(pairs)}): {measured_data_filepath}", print_file_name=False)
+            cls._analyse(cfg, prf_model, prf_space, fit, runs, [measured_data_filepath], result_filepath, 'individual',
+                         stimulus_filepath, report, label=measured_data_filepath)
         print ("All files processed...")
-
-      
 
     @classmethod
     def run(cls, cfg, prf_model, prf_space, report):

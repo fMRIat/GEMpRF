@@ -99,13 +99,16 @@ def test_host_cache_gives_the_estimates_of_per_batch_synthesis(model):
     signals: DN noise-free truths moved by up to 0.04 deg). A near-tie can still flip the winner along DN's poorly
     determined normalization axes (GPU 2026-11-08: 1 of 100 vertices in two datasets, sigma_n or the gain one grid
     step apart, R^2 within 2.1e-6, x, y, size identical): x, y, size are asserted exact, R^2 to 1e-5, the rest
-    printed. One- and two-amplitude fits (DN: two segments)."""
+    printed. One- and two-amplitude fits (DN: two segments). DN with derivatives in the fine fit: from the neighbour
+    scores alone (derivatives="auto" for DN) a winner one step away along sigma_n fits the quadratic over another
+    neighbourhood, which moved x by 0.015 deg (GPU 2026-11-11)."""
     from sim.evaluate import read_estimates
 
+    derivatives = ["--derivatives", "on_demand"] if model == "dn" else []
     runs = {}
     for mode in ("auto", "float32", "off"):
         out = _run(os.path.join(HERE, "temp", f"staged_{model}_cache-{mode}"), model,
-                   ["--staged", "2", "--only", "on_grid", "--host-cache", mode])
+                   ["--staged", "2", "--only", "on_grid", "--host-cache", mode] + derivatives)
         runs[mode] = {os.path.basename(f): read_estimates(f) for f in sorted(glob.glob(os.path.join(out, "results", "*_estimates.h5")))}
     assert runs["auto"].keys() == runs["off"].keys() == runs["float32"].keys() and runs["off"]
     exact, worst = ("Centerx0", "Centery0", "sigmaMajor", "sigmaMinor"), {}

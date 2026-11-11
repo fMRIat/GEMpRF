@@ -283,39 +283,42 @@ def print_report(report):
             print(f"{name if sub == 'all' else '':52s} {sub:8s} {b['n']:4d} {b['within_half_step']:7.3f}  {cells}{tail}")
 
 
-def _compare_block(label, m, b, cnr, problems):
+def _compare_block(label, m, b, cnr, problems, two_sample=False):
     n = m["n"]
     if not n or not b or not b.get("n"):
         return
     noise_free = not np.isfinite(cnr)
+    spread = np.sqrt(2.0) if two_sample else 1.0                    # SE of a difference of two estimates
     for p, v in m["params"].items():
         vb = b["params"][p]
         if noise_free:
             tol = NOISE_FREE_TOL["rmse_steps"] * vb["step"]
         else:
-            tol = 2.0 * vb["rmse"] / np.sqrt(2.0 * max(n - 1, 1))   # 2 SE of an RMS estimate
+            tol = 2.0 * spread * vb["rmse"] / np.sqrt(2.0 * max(n - 1, 1))   # 2 SE of an RMS estimate
         if v["rmse"] > vb["rmse"] + tol:
             problems.append(f"{label}: {p} RMSE {v['rmse']:.4g} > baseline {vb['rmse']:.4g} (+tol {tol:.2g})")
     wb, w = b["within_half_step"], m["within_half_step"]
-    tol = NOISE_FREE_TOL["within_half_step"] if noise_free else 2.0 * np.sqrt(max(wb * (1 - wb), 1.0 / n) / n)
+    tol = NOISE_FREE_TOL["within_half_step"] if noise_free else 2.0 * spread * np.sqrt(max(wb * (1 - wb), 1.0 / n) / n)
     if w < wb - tol:
         problems.append(f"{label}: within-half-step {w:.3f} < baseline {wb:.3f} (-tol {tol:.2g})")
 
 
-def compare(report, baseline):
+def compare(report, baseline, two_sample=False):
     """Return a list of regression messages (empty = no regression).
 
-    Checks all truths and, where both sides have them, the interior and edge subsets separately.
+    Checks all truths and, where both sides have them, the interior and edge subsets separately. ``baseline``: a
+    frozen run (its errors taken as given), or with ``two_sample`` another run on other noise, both estimates (the
+    tolerance of noisy sets is then that of their difference, sqrt(2) times wider).
     """
     problems = []
     for name, m in report.items():
         b = baseline.get(name)
         if b is None:
             continue
-        _compare_block(name, m, b, m["cnr"], problems)
+        _compare_block(name, m, b, m["cnr"], problems, two_sample)
         for sub in ("interior", "edge"):
             if sub in m and sub in b:
-                _compare_block(f"{name} [{sub}]", m[sub], b[sub], m["cnr"], problems)
+                _compare_block(f"{name} [{sub}]", m[sub], b[sub], m["cnr"], problems, two_sample)
         noise_free = not np.isfinite(m["cnr"])
         fb, fbb = m["fallback"]["total"], b["fallback"]["total"]
         if fb > fbb + 2.0 * np.sqrt(max(fbb, 1.0)) + (0 if noise_free else 1):

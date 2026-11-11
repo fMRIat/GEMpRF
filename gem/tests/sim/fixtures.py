@@ -19,6 +19,7 @@ Layout of OUT_DIR::
 Dataset names avoid dots (GEM names its output after ``basename.split('.')[0]``).
 """
 import argparse
+import dataclasses
 import json
 import os
 import shutil
@@ -229,6 +230,10 @@ def main(argv=None):
                     help="default: 3n2 for the 2-D model, bar1d for the 1-D model")
     ap.add_argument("--hires", type=int, default=0, help="upsample the stimulus in time by this factor")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--noise-seed", type=int, default=None,
+                    help="base of the noise seeds (default: --seed): the same truths with other noise")
+    ap.add_argument("--reverse", action="store_true",
+                    help="the stimulus played backwards in time: a second run of the same truths (concatenated runs)")
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; the first is the default GPU")
     ap.add_argument("--batches", type=int, default=4)
     ap.add_argument("--no-refine", action="store_true", help="grid search only (convention check)")
@@ -257,6 +262,8 @@ def main(argv=None):
     if (args.model == "gaussian_1d") != (args.stimulus == "bar1d"):
         raise SystemExit(f"model {args.model} needs a {'1-D' if args.model == 'gaussian_1d' else '2-D'} stimulus")
     stim = load_stimulus(args.stimulus, args.hires)
+    if args.reverse:
+        stim = dataclasses.replace(stim, frames=np.ascontiguousarray(stim.frames[..., ::-1]))
     grid = sc.default_grid(args.model)
     write_nifti(os.path.join(out_dir, STIMULUS_FILENAME), stim.frames[:, :, None, :], stim.TR)
     scan_tr = stim.TR * (args.hires if args.hires and args.hires > 1 else 1)
@@ -265,7 +272,7 @@ def main(argv=None):
     if args.only:
         sets = {k: v for k, v in sets.items() if k in args.only.split(",")}
     bold_paths, datasets = [], []
-    seed = args.seed * 1000
+    seed = (args.seed if args.noise_seed is None else args.noise_seed) * 1000
     for set_name, (params, amps) in sets.items():
         for cnr, noise in SUITES[args.suite]["conditions"]:
             seed += 1
