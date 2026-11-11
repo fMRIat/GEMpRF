@@ -112,6 +112,13 @@ class GemAnalysisTests(unittest.TestCase):
         sigmas.set("min_sigma", "0.5")
         sigmas.set("max_sigma", "5")
 
+        # one GPU: the template lists 0-3, which GEM checks against every GPU of the machine (pynvml), but within one
+        # pytest process CUDA keeps the devices it saw first (e.g. CUDA_VISIBLE_DEVICES=0,1): GPU 2 was an invalid
+        # device ordinal there (2026-11-11)
+        additional = root.find(".//additional_available_gpus")
+        for gpu in additional.findall("gpu"):
+            additional.remove(gpu)
+
         tree.write(self.config_path)
 
     def _result_json(self):

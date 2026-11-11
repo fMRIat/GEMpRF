@@ -43,6 +43,9 @@ class PRFModel(metaclass=abc.ABCMeta):
     second_amplitude_columns = ()
     #: False for a model without derived derivatives: no derivative signals, the fine fit uses the score values alone
     has_derivatives = True
+    #: whether refine_fitting/@derivatives="auto" gives the fine fit derivative signals; False where the simulated
+    #: recovery is as good or better from the neighbour scores alone (an explicit mode in the config overrides it)
+    auto_derivatives = True
     #: True for a model that may use the staged search (config staged_search; gem.fitting.staged_fit): its first extra
     #: axis is a pRF size, so a Gaussian search over (positions x those sizes) seeds it
     stageable = False

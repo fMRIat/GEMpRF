@@ -33,6 +33,9 @@ from gem.space.PRFSpace import PRFSpace
 class PRFDNModel(PRFGaussianModel):
     config_name = "dn"
     stageable = True
+    # sim recovery, quick and standard suites (2026-11-11): from the neighbour scores alone as good as with derivatives
+    # (noisy sets: 8 vs 5 errors beyond 2 SE, within chance), coimbra24 sub-002 341 -> 66 s per input, R2 unchanged
+    auto_derivatives = False
     linear_amplitudes = 2
     second_sign = -1                                   # the normalization regressor is subtracted (B >= 0)
     amplitude_ratio_output = "baseline_ratio"

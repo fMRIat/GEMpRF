@@ -51,6 +51,22 @@ def test_derivatives_go_where_they_fit():
         assert mode(asked, True, never) == asked
 
 
+def test_auto_derivatives_by_model():
+    """derivatives="auto": none for CSS and DN (their sim recovery is as good or better from the neighbour scores
+    alone), derivatives for the other models; an explicit mode applies to every model, "none" and a disabled fine fit
+    to none."""
+    from types import SimpleNamespace
+    from gem.model.registry import MODELS
+    from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
+
+    uses = lambda mode, model, enabled=True: GEMpRFAnalysis.uses_derivatives(       # noqa: E731
+        SimpleNamespace(refine_derivatives=mode, refine_fitting_enabled=enabled), model)
+    assert {name for name, model in MODELS.items() if not uses("auto", model)} == {"css", "dn"}
+    for model in MODELS.values():
+        assert uses("precomputed", model) and uses("host", model) and uses("on_demand", model), model
+        assert not uses("none", model) and not uses("precomputed", model, enabled=False), model
+
+
 def _gpu():
     cupy = pytest.importorskip("cupy")
     try:

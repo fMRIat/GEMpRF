@@ -263,6 +263,14 @@ class GEMpRFAnalysis:
         return 2 * num_bytes / num_gpus <= cls.GPU_SHARE * free
 
     @staticmethod
+    def uses_derivatives(cfg, prf_model):
+        """Whether the fine fit gets derivative signals: refine_fitting/@derivatives other than "none", and for "auto"
+        only a model whose auto_derivatives is True (CSS and DN fit the neighbour scores alone)."""
+        mode = cfg.refine_derivatives
+        return bool(cfg.refine_fitting_enabled and prf_model.has_derivatives and mode != "none"
+                    and (mode != "auto" or prf_model.auto_derivatives))
+
+    @staticmethod
     def derivative_mode(mode, signals_on_gpus, derivatives_fit):
         """Where the full search's derivative signals go, for config ``mode``: "auto" precomputed if
         ``derivatives_fit()`` (on the GPUs beside the signals), "precomputed" as asked; either "host" (on_demand if
@@ -289,10 +297,13 @@ class GEMpRFAnalysis:
 
         The signals sit on the GPUs where they fit, else in host memory (shared by the workers), from where the grid
         search reads them block by block; float32 with grid_search/@precision="float32". The derivatives (config
-        refine_fitting/@derivatives="auto") are precomputed where they fit on the GPUs beside the signals, else kept in
-        host memory, else synthesized per batch."""
+        refine_fitting/@derivatives="auto", for a model whose auto_derivatives is True) are precomputed where they fit on
+        the GPUs beside the signals, else kept in host memory, else synthesized per batch."""
         segments = prf_model.signal_models(prf_space)
-        with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives and cfg.refine_derivatives != "none"
+        with_derivatives = cls.uses_derivatives(cfg, prf_model)
+        if cfg.refine_fitting_enabled and prf_model.has_derivatives and not with_derivatives and cfg.refine_derivatives == "auto":
+            Logger.print_blue_message(f"Fine fit from the neighbour scores alone, no derivative signals "
+                                      f"(derivatives=\"auto\" for {prf_model.config_name})", print_file_name=False)
         if cfg.staged_search["enable"] and prf_model.stageable:
             return cls.build_staged_fit(cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives)
         num_signals = sum(len(space.multi_dim_points_cpu) for _, space in segments)

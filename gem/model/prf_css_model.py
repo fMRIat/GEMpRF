@@ -29,6 +29,9 @@ from gem.model.selected_prf_model import SelectedPRFModel
 
 class PRFCSSModel(PRFGaussianModel):
     config_name = "css"
+    # sim recovery, quick and standard suites (2026-11-11): from the neighbour scores alone better than with derivatives
+    # (noisy sets: 31 errors beyond 2 SE larger with derivatives, 0 without), and no 47 GB derivative store (coimbra24)
+    auto_derivatives = False
     stageable = True
     fallback_axis_bits = ("x_too_far", "y_too_far", "sigma_too_far", "exponent_too_far")
     output_columns = ("Centerx0", "Centery0", "sigmaMajor", "exponent")
