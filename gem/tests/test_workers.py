@@ -266,4 +266,5 @@ def test_two_workers_write_the_estimates_of_one_process():
         for key in sorted(set(one) - {"_duration_sec"}):
             a, b = np.asarray(one[key]), np.asarray(runs["2"][name][key])
             assert np.array_equal(a, b, equal_nan=a.dtype.kind in "fc"), (name, key)
-    assert set(glob.glob("/dev/shm/gem-*")) == shm_before          # the shared stores are gone with the workers
+    # the shared stores are gone with the workers (none new; one left by an earlier test's killed run is removed)
+    assert set(glob.glob("/dev/shm/gem-*")) <= shm_before

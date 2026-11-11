@@ -86,7 +86,10 @@ class StagedFit:
             winners = columns[rows, best]
             first_valid = columns[rows, cp.argmax(columns >= 0, axis=1)]
             winners = cp.where(winners >= 0, winners, first_valid)   # every candidate degenerate (-inf): any valid one
-            return cp.asnumpy(winners), (None, scores[rows, best])
+            # float32 cached signals: the winner's score again in float64, which the fallback test compares the refined
+            # fit's with (until 2026-11-10 it compared with the float32-rounded one: DN)
+            score = scores[rows, best] if self.inner.signals_exact else self.inner.winner_scores(Y, winners)
+            return cp.asnumpy(winners), (None, score)
 
     def grid_points(self, winners):
         return self.space.multi_dim_points_cpu[winners]

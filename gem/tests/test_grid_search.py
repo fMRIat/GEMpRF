@@ -44,6 +44,29 @@ def test_one_amplitude_search_finds_the_dense_argmax(gpu):
     np.testing.assert_allclose(cp.asnumpy(best), e.max(axis=1), rtol=1e-12)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_one_amplitude_search_lets_nan_and_inf_lose_and_keeps_the_first_of_a_tie(gpu, dtype):
+    """The folding argmax kernel: NaN and +inf scores lose, a tie inside a block (and across blocks) keeps the first
+    column, a block narrower than the kernel's 256 threads, and a vertex whose every score is degenerate keeps column
+    0 with -inf, as folding, cp.argmax and the running comparison did."""
+    rng = np.random.default_rng(1)
+    T, V, N = 40, 37, 777
+    Y, S = rng.standard_normal((T, V)), _unit_columns(rng, T, N)
+    S[:, 10] = np.nan
+    S[:, 11] = np.inf
+    S[:, 301], S[:, 650] = S[:, 300], S[:, 300]                      # ties in one block and in a later one
+    fetch, n = gpu.batch_fetcher([cp.asarray(S)])
+    win, best = gpu.one_amplitude_search(cp.asarray(Y), fetch, n, dtype)
+    with np.errstate(invalid="ignore"):
+        e = Y.T.astype(dtype) @ S.astype(dtype)
+    e[~np.isfinite(e) | np.isnan(e)] = -np.inf
+    assert np.array_equal(cp.asnumpy(win), np.argmax(e, axis=1))
+    np.testing.assert_allclose(cp.asnumpy(best), e.max(axis=1), rtol=1e-12 if dtype == np.float64 else 1e-5)
+    fetch, n = gpu.batch_fetcher([cp.full((T, 120), np.inf)])        # every signal degenerate
+    win, best = gpu.one_amplitude_search(cp.asarray(Y), fetch, n, dtype)
+    assert not cp.asnumpy(win).any() and np.isneginf(cp.asnumpy(best)).all()
+
+
 def test_two_amplitude_search_matches_the_reference_pair_search(gpu):
     """DoG-like structure: per position a basis of sigmas, grid points = (centre, surround) pairs at one position;
     reference: gem.core.two_amplitudes.grid_search on the dense projections."""

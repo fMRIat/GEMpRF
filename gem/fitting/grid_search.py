@@ -7,7 +7,8 @@ to form the whole (V, N) matrix on the default GPU, copy the other GPUs' parts t
 805 GB of GPU-to-GPU copies per input; the DoG pair search spent 208 of its 241 s in separate array operations over
 (V, chunk) temporaries.
 
-* ``one_amplitude_search``: y . s' by GEMM per block, best per vertex.
+* ``one_amplitude_search``: y . s' by GEMM per block, best per vertex (in float64, or float32: config
+  grid_search/@precision, only the winner taken from it).
 * ``two_amplitude_search``: per block of grid points the projections of its regressors' unique signals by GEMM, then
   one kernel scores every grid point from (p_1, p_2, r) as gem.core.two_amplitudes.score does and keeps the best.
 * ``dots``: y_v . s_c for each (vertex, column) pair asked for -- the fine fit's neighbours, the staged search's
@@ -21,11 +22,45 @@ from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 #: bytes of the score block formed per GEMM (V x columns); fixed, so a batch's peak does not grow with the grid
 BLOCK_BYTES = 512 * 1024 ** 2
 
-# +inf (a degenerate signal, gem.signals: its column is set to +inf) and NaN lose, as GridFit._fold_positive_infinity
-# and nanargmax made them
-_lose_non_finite_max = cp.ElementwiseKernel(
-    '', 'float64 e', 'if (isnan(e) || (isinf(e) && e > 0)) e = __longlong_as_double(0xfff0000000000000ULL);',
-    'gem_lose_non_finite_max')
+# Per row v of a score block e (V, width; C order): the first maximum, with +inf (a degenerate signal, gem.signals: its
+# column is set to +inf) and NaN losing as GridFit._fold_positive_infinity and nanargmax made them, replaces the running
+# best of v (best, win) if it is above it -- as folding the block, cp.argmax and comparing did in three passes over it
+# (coimbra24 CSS: 512 MB per block), in one. One block of 256 threads per row; ties keep the first column.
+_FOLD_ARGMAX = r'''
+extern "C" __global__ void gem_fold_argmax_{name}(const {T}* e, const long long width, const long long lo,
+                                                  double* best, long long* win) {{
+    const double lose = __longlong_as_double(0xfff0000000000000ULL);
+    const {T}* row = e + blockIdx.x * width;
+    double bv = lose;
+    long long bk = width;
+    for (long long j = threadIdx.x; j < width; j += blockDim.x) {{
+        double x = (double)row[j];
+        if (isnan(x) || (isinf(x) && x > 0)) x = lose;
+        if (x > bv || (x == bv && j < bk)) {{ bv = x; bk = j; }}
+    }}
+    __shared__ double sv[256];
+    __shared__ long long sk[256];
+    sv[threadIdx.x] = bv;
+    sk[threadIdx.x] = bk;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {{
+        if (threadIdx.x < s) {{
+            const double ov = sv[threadIdx.x + s];
+            const long long ok = sk[threadIdx.x + s];
+            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && ok < sk[threadIdx.x])) {{
+                sv[threadIdx.x] = ov;
+                sk[threadIdx.x] = ok;
+            }}
+        }}
+        __syncthreads();
+    }}
+    if (threadIdx.x == 0 && sv[0] > best[blockIdx.x]) {{
+        best[blockIdx.x] = sv[0];
+        win[blockIdx.x] = sk[0] + lo;
+    }}
+}}'''
+_fold_argmax = {np.dtype(d): cp.RawKernel(_FOLD_ARGMAX.format(name=n, T=t), f"gem_fold_argmax_{n}")
+                for d, n, t in ((np.float64, "f64", "double"), (np.float32, "f32", "float"))}
 
 _dot = cp.ElementwiseKernel(
     'raw float64 Yt, raw float64 St, int64 v, int64 u, int64 T', 'float64 out',
@@ -87,17 +122,26 @@ def _keep_better(best, win, val, arg):
     return cp.where(better, val, best), cp.where(better, arg, win)
 
 
-def one_amplitude_search(Y, fetch, num_columns):
-    """Best column (V,) and its score y . s' (V,) over the signal columns 0..num_columns, on the default GPU."""
+def search_precision(cfg):
+    """The dtype of the grid search's products (config grid_search/@precision)."""
+    return np.float32 if getattr(cfg, "search_precision", "float64") == "float32" else np.float64
+
+
+def _as(a, dtype):
+    return a if a.dtype == dtype else a.astype(dtype)
+
+
+def one_amplitude_search(Y, fetch, num_columns, dtype=np.float64):
+    """Best column (V,) and its score y . s' (V,) over the signal columns 0..num_columns, on the default GPU; the
+    products in ``dtype`` (float32: the score is float32-rounded, the caller recomputes the winner's)."""
     with _device():
         V = Y.shape[1]
-        rows, width = cp.arange(V), max(1, BLOCK_BYTES // (8 * V))
+        width = max(1, BLOCK_BYTES // (8 * V))
         best, win = cp.full(V, -cp.inf), cp.zeros(V, dtype=cp.int64)
+        Yt = _as(Y.T, dtype)
         for lo in range(0, num_columns, width):
-            e = Y.T @ fetch(np.arange(lo, min(lo + width, num_columns)))
-            _lose_non_finite_max(e)
-            arg = cp.argmax(e, axis=1)
-            best, win = _keep_better(best, win, e[rows, arg], arg + lo)
+            e = cp.ascontiguousarray(Yt @ _as(fetch(np.arange(lo, min(lo + width, num_columns))), dtype))
+            _fold_argmax[e.dtype]((V,), (256,), (e, np.int64(e.shape[1]), np.int64(lo), best, win))
         return win, best
 
 
@@ -119,13 +163,15 @@ class PairPlan:
                 self.blocks.append((lo, hi, unique, local[:hi - lo], local[hi - lo:], r[lo:hi]))
 
 
-def two_amplitude_search(Y, fetch, plan, second_sign, group=256):
-    """Best grid point (V,) and its score (V,) of a two-amplitude model (gem.core.two_amplitudes), on the default GPU."""
+def two_amplitude_search(Y, fetch, plan, second_sign, group=256, dtype=np.float64):
+    """Best grid point (V,) and its score (V,) of a two-amplitude model (gem.core.two_amplitudes), on the default GPU;
+    the projections in ``dtype`` (float32: as one_amplitude_search)."""
     with _device():
         V = Y.shape[1]
         best, win = cp.full(V, -cp.inf), cp.zeros(V, dtype=cp.int64)
+        Yq = _as(Y, dtype)
         for lo, hi, unique, c, s, r in plan.blocks:
-            Pt = cp.ascontiguousarray(fetch(unique).T @ Y)            # (unique columns, V)
+            Pt = cp.ascontiguousarray(_as(_as(fetch(unique), dtype).T @ Yq, np.float64))   # (unique columns, V)
             n = hi - lo
             groups = (n + group - 1) // group
             vals, args = cp.empty((groups, V)), cp.empty((groups, V), dtype=cp.int64)

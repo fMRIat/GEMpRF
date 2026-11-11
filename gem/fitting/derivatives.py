@@ -118,12 +118,12 @@ class _PinnedGather:
             return cp.ascontiguousarray(device.T, dtype=cp.float64)
 
 
-def _fill(host, source, chunk, share, count):
-    """The columns of ``source`` in every ``count``-th chunk from the ``share``-th on into ``host``: (n, T) from its
-    signals (T, c), or (d, n, T) from its d derivative arrays."""
+def _fill(host, signals, chunk, share, count):
+    """The columns ``signals(cols)`` gives, in every ``count``-th chunk from the ``share``-th on, into ``host``: (n, T)
+    from signals (T, c), or (d, n, T) from d derivative arrays."""
     n = host.shape[-2]
     for start in range(share * chunk, n, count * chunk):
-        parts = source.signals(np.arange(start, min(start + chunk, n)))
+        parts = signals(np.arange(start, min(start + chunk, n)))
         for k, part in enumerate(parts if host.ndim == 3 else [parts]):
             (host[k] if host.ndim == 3 else host)[start:start + part.shape[1]] = cp.asnumpy(part.T)
 
@@ -145,9 +145,11 @@ class HostCachedSignals:
         self.exact = self if host.dtype == np.float64 else source
 
     @classmethod
-    def build(cls, source, dtypes=(np.float64,), chunk=1 << 20):
+    def build(cls, source, dtypes=(np.float64,), chunk=1 << 20, signals=None):
+        """From ``signals(cols)`` (default: synthesized by ``source``; precomputed batches: copied)."""
         shape = (int(source.starts[-1]), source.O.shape[0])
-        host = host_store(f"signals_{shape[0]}x{shape[1]}", shape, dtypes, lambda h, *share: _fill(h, source, chunk, *share))
+        host = host_store(f"signals_{shape[0]}x{shape[1]}", shape, dtypes,
+                          lambda h, *share: _fill(h, signals or source.signals, chunk, *share))
         return None if host is None else cls(source, host)
 
     def signals(self, cols):
@@ -175,7 +177,7 @@ class HostCachedDerivatives:
     def build(cls, source, chunk=1 << 19):
         shape = (max(model.num_dimensions for model, _ in source.segments), int(source.starts[-1]), source.O.shape[0])
         host = host_store("derivatives_" + "x".join(map(str, shape)), shape, (np.float64,),
-                          lambda h, *share: _fill(h, source, chunk, *share))
+                          lambda h, *share: _fill(h, source.signals, chunk, *share))
         return None if host is None else cls(host)
 
     def signals(self, cols):

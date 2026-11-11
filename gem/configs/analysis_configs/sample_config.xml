@@ -8,6 +8,7 @@
 
 <root version="0.2.1">
   <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off -->
+  <grid_search precision="float64"/> <!-- float64, or float32: the model's signals kept and multiplied in float32 for the grid search (half the memory; 2x on V100, far more on GeForce cards); only the winner comes from them, its score, the fine fit and R2 stay float64. Signals closer than float32's rounding are not told apart: CSS's exponent on noise-free data -->
 
   <!-- Stimulus data -->
   <stimulus comment="Only in Nifti Format">

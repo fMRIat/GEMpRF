@@ -135,9 +135,10 @@ class ConfigurationWrapper:
         cls.refine_trust_region_steps = refine_fitting_node_params.get('trust_region_steps', 1.0)
         # Derivative signals for the fine fit: "precomputed" for the whole grid at setup on the GPUs (GEM's original way),
         # "host" for the whole grid at setup in host memory (on_demand if they do not fit), "on_demand" per batch at the
-        # winners' neighbours only (gem.fitting.derivatives), or "none": the quadratic is fitted to the neighbours'
-        # scores alone (as for a model without derivatives). Absent -> precomputed.
-        cls.refine_derivatives = refine_fitting_node_params.get('derivatives', 'precomputed')
+        # winners' neighbours only (gem.fitting.derivatives), "none": the quadratic is fitted to the neighbours' scores
+        # alone (as for a model without derivatives), or "auto": precomputed where they fit on the GPUs beside the
+        # signals, else host, else on demand (GEMpRFAnalysis.place). Absent -> auto.
+        cls.refine_derivatives = refine_fitting_node_params.get('derivatives', 'auto')
         # Staged search (gem.fitting.staged_fit) for the models that allow it: the Gaussian grid search first, then the
         # model's grid within +-window_steps grid steps of each vertex's winner. Absent -> off (the full grid search).
         # host_cache: the model's signals in host memory (gem.fitting.derivatives.HostCachedSignals): "auto" (float64,
@@ -148,8 +149,15 @@ class ConfigurationWrapper:
             "host_cache": lambda v: {"true": "auto", "false": "off"}.get(v.lower(), v.lower())}))
         if cls.staged_search["host_cache"] not in ("auto", "float32", "off"):
             raise ValueError(f"staged_search/@host_cache must be auto, float32 or off, not {cls.staged_search['host_cache']!r}")
-        if cls.refine_derivatives not in ('precomputed', 'host', 'on_demand', 'none'):
-            raise ValueError(f"refine_fitting/@derivatives must be 'precomputed', 'host', 'on_demand' or 'none', not {cls.refine_derivatives!r}")
+        if cls.refine_derivatives not in ('auto', 'precomputed', 'host', 'on_demand', 'none'):
+            raise ValueError(f"refine_fitting/@derivatives must be 'auto', 'precomputed', 'host', 'on_demand' or 'none', "
+                             f"not {cls.refine_derivatives!r}")
+        # Precision of the grid search's scores (gem.fitting.grid_search): "float64", or "float32": the model's signals
+        # kept and multiplied in float32 (half the memory; V100 2x, GeForce cards ~30x the float64 rate), only the winner
+        # taken from them -- its score, the neighbours' scores, the fine fit and R^2 stay float64. Absent -> float64.
+        cls.search_precision = cls.parse_attrs(cls.config_data.get("grid_search", {}), {"precision": str}).get("precision", "float64")
+        if cls.search_precision not in ("float64", "float32"):
+            raise ValueError(f"grid_search/@precision must be float64 or float32, not {cls.search_precision!r}")
      
         # Optional analysis params
         opt_node = cls.search_space.get("optional_analysis_params", {})

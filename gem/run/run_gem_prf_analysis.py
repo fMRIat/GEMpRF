@@ -33,7 +33,7 @@ from gem.fitting.hpc_grid_fit import GridFit
 from gem.fitting.hpc_refine_fit import RefineFit
 from gem.fitting.one_amplitude_fit import OneAmplitudeFit, model_signals_cpu
 from gem.fitting.two_amplitude_fit import TwoAmplitudeFit
-from gem.fitting.grid_search import BLOCK_BYTES
+from gem.fitting.grid_search import BLOCK_BYTES, batch_fetcher, search_precision
 from gem.fitting.derivatives import PrecomputedDerivatives, OnDemandDerivatives, OnDemandSignals, HostCachedSignals, HostCachedDerivatives
 from gem.fitting.staged_fit import StagedFit
 from gem.analysis.prf_analysis import PRFAnalysis
@@ -250,27 +250,94 @@ class GEMpRFAnalysis:
     def get_refined_signals_cpu(cls, refined_prf_params_XY : np.ndarray, prf_model : PRFModel, stimulus : Stimulus, cfg):
         return model_signals_cpu(refined_prf_params_XY, prf_model, stimulus, cfg)
 
+    #: Share of the GPUs' free memory that signals may take while they are built. At the peak the raw and the
+    #: orthonormalized signals sit side by side (coimbra24 CSS, 2026-11-10: 11.7 GB of signals failed at 23.8 GB
+    #: allocated on a 32 GB GPU, before their normalization in place); the rest is left to the fit.
+    GPU_SHARE = 0.85
+
+    @classmethod
+    def fits_on_gpus(cls, cfg, num_bytes):
+        """Whether ``num_bytes`` of float64 signals, spread evenly over the GPUs the synthesis uses, can be built there."""
+        num_gpus = SignalSynthesizer.get_available_gpus(2, cfg)[1]
+        free = min(gpu_utils.device_available_mem_bytes(device_id=g) for g in range(num_gpus))
+        return 2 * num_bytes / num_gpus <= cls.GPU_SHARE * free
+
+    @staticmethod
+    def derivative_mode(mode, signals_on_gpus, derivatives_fit):
+        """Where the full search's derivative signals go, for config ``mode``: "auto" precomputed if
+        ``derivatives_fit()`` (on the GPUs beside the signals), "precomputed" as asked; either "host" (on_demand if
+        they do not fit there) when the signals are not on the GPUs or (auto) the derivatives do not fit beside them."""
+        if mode not in ("auto", "precomputed"):
+            return mode
+        return "precomputed" if signals_on_gpus and (mode == "precomputed" or derivatives_fit()) else "host"
+
+    @staticmethod
+    def to_float32(batches):
+        """float32 copies of signal batches on their GPUs, each float64 batch released as it is copied."""
+        out = []
+        while batches:
+            batch = batches.pop(0)
+            with cp.cuda.Device(batch.device.id):
+                out.append(batch.astype(cp.float32))
+            del batch
+        return out
+
     @classmethod
     def build_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus):
         """The model's fit (individual runs): its signals, its derivative signals and the scorer for its number of
-        linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit)."""
+        linear amplitudes (gem.fitting.one_amplitude_fit, gem.fitting.two_amplitude_fit).
+
+        The signals sit on the GPUs where they fit, else in host memory (shared by the workers), from where the grid
+        search reads them block by block; float32 with grid_search/@precision="float32". The derivatives (config
+        refine_fitting/@derivatives="auto") are precomputed where they fit on the GPUs beside the signals, else kept in
+        host memory, else synthesized per batch."""
         segments = prf_model.signal_models(prf_space)
         with_derivatives = cfg.refine_fitting_enabled and prf_model.has_derivatives and cfg.refine_derivatives != "none"
         if cfg.staged_search["enable"] and prf_model.stageable:
             return cls.build_staged_fit(cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives)
-        precomputed = with_derivatives and cfg.refine_derivatives == "precomputed"
-        S_batches, dS_batches_list = [], None
-        for model, space in segments:
-            S, dS = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=space, prf_model=model, stimulus=stimulus,
-                                                        cfg=cfg, derivatives=precomputed)
-            S_batches += S
-            dS_batches_list = dS if dS_batches_list is None else [a + b for a, b in zip(dS_batches_list, dS)]
+        num_signals = sum(len(space.multi_dim_points_cpu) for _, space in segments)
+        signal_bytes, precision, t0 = 8 * num_signals * O_gpu.shape[0], search_precision(cfg), time.time()
+        on_gpus = cls.fits_on_gpus(cfg, signal_bytes)
+        d = max(model.num_dimensions for model, _ in segments)
+        mode = cls.derivative_mode(cfg.refine_derivatives if with_derivatives else "none", on_gpus,
+                                   lambda: cls.fits_on_gpus(cfg, (1 + d) * signal_bytes))
+        exact = OnDemandSignals(segments, O_gpu, stimulus, cfg)       # float64 signals, synthesized where asked for
+        S_batches, dS_batches_list = None, None
+        if on_gpus:
+            S_batches = []
+            for model, space in segments:
+                S, dS = cls.compute_orthonormalized_signals(O_gpu=O_gpu, prf_space=space, prf_model=model, stimulus=stimulus,
+                                                            cfg=cfg, derivatives=mode == "precomputed")
+                S_batches += S
+                dS_batches_list = dS if dS_batches_list is None else [a + b for a, b in zip(dS_batches_list, dS)]
+            del S, dS                                                 # (to_float32 releases the float64 batches)
+            source, where = exact, f"on the GPUs ({signal_bytes * np.dtype(precision).itemsize / 8e9:.1f} GB, {np.dtype(precision).name}"
+            if precision == np.float32:
+                # the float64 signals the fine fit reads, copied to host memory first: synthesized per batch instead,
+                # the neighbours of a batch's winners (CSS: 81 per vertex) could cost more than the float32 search
+                # saves (CSS on-demand derivatives, 2026-11-10 profile: 61 us per column)
+                cached = HostCachedSignals.build(exact, (np.float64,), chunk=1 << 18, signals=batch_fetcher(S_batches)[0])
+                source = cached or exact
+                where += (", their float64 copy in host memory" if cached else
+                          ", float64 for the fine fit synthesized per batch: no room in host memory")
+                S_batches = cls.to_float32(S_batches)
+        else:
+            source = HostCachedSignals.build(exact, (np.float32,) if precision == np.float32 else (np.float64, np.float32))
+            if source is None:
+                raise MemoryError(f"The model's {num_signals} signals ({signal_bytes / 1e9:.1f} GB in float64) fit neither on "
+                                  f"the GPUs nor in host memory ({available_host_memory() / 1e9:.1f} GB available): enable "
+                                  f"the staged search (config staged_search) or use a coarser grid")
+            where = (f"in host memory, read from there by the grid search: they do not fit on the GPUs "
+                     f"({source.host.nbytes / 1e9:.1f} GB, {source.host.dtype.name}")
+        Logger.print_green_message(f"Signals: {num_signals} {where}, {time.time() - t0:.0f} s)", print_file_name=False)
         derivatives = None
-        if with_derivatives:
-            derivatives = PrecomputedDerivatives(dS_batches_list) if precomputed else cls.derivative_source(cfg, segments, O_gpu, stimulus)
+        if mode == "precomputed":
+            derivatives = PrecomputedDerivatives(dS_batches_list)
+        elif mode in ("host", "on_demand"):
+            derivatives = cls.derivative_source(cfg, segments, O_gpu, stimulus, mode)
         if prf_model.linear_amplitudes == 1:
-            return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg)
-        return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg)
+            return OneAmplitudeFit(prf_space, prf_model, S_batches, derivatives, O_gpu, stimulus, cfg, source=source)
+        return TwoAmplitudeFit(prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg, source=source)
 
     @classmethod
     def build_staged_fit(cls, cfg, O_gpu, prf_space, prf_model, stimulus, segments, with_derivatives):
@@ -314,11 +381,11 @@ class GEMpRFAnalysis:
         return StagedFit(inner, seed, prf_space, cfg.staged_search["window_steps"])
 
     @classmethod
-    def derivative_source(cls, cfg, segments, O_gpu, stimulus):
-        """The fine fit's derivative signals synthesized per batch, or (derivatives="host") once into host memory if they
-        take at most 3/4 of the available memory."""
+    def derivative_source(cls, cfg, segments, O_gpu, stimulus, mode=None):
+        """The fine fit's derivative signals synthesized per batch, or (``mode``, default the config's derivatives:
+        "host" or "auto") once into host memory if they take at most 3/4 of the available memory."""
         source = OnDemandDerivatives(segments, O_gpu, stimulus, cfg)
-        if cfg.refine_derivatives != "host":
+        if (mode or cfg.refine_derivatives) not in ("host", "auto"):
             return source
         t0 = time.time()
         cached = HostCachedDerivatives.build(source)

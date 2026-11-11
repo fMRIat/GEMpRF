@@ -103,11 +103,12 @@ def write_nifti(path, data, tr):
 
 
 def write_config(out_dir, stim, bold_paths, gem_model, grid_spec, gpus, batches, refine=True, trust_region=None,
-                 min_coverage=None, derivatives=None, staged=None, host_cache="auto", workers="1"):
+                 min_coverage=None, derivatives=None, staged=None, host_cache="auto", workers="1", precision="float64"):
     cfg_path = os.path.join(out_dir, "config.xml")
     shutil.copyfile(CONFIG_TEMPLATE, cfg_path)
     tree = ET.parse(cfg_path)
     root = tree.getroot()
+    root.find(".//grid_search").set("precision", precision)
 
     root.find(".//refine_fitting").set("enable", "True" if refine else "False")
     if trust_region is not None:
@@ -235,8 +236,10 @@ def main(argv=None):
                     help="refine trust region in grid steps (0 = off, i.e. pre-change GEM); default: config template")
     ap.add_argument("--min-coverage", type=float, default=None,
                     help="grid cut: drop points whose pRF lies less than this on the stimulus (0 = off); default: template")
-    ap.add_argument("--derivatives", default=None, choices=["precomputed", "host", "on_demand", "none"],
-                    help="derivative signals for the fine fit; default: config template (precomputed)")
+    ap.add_argument("--derivatives", default=None, choices=["auto", "precomputed", "host", "on_demand", "none"],
+                    help="derivative signals for the fine fit; default: config template (auto)")
+    ap.add_argument("--precision", default="float64", choices=["float64", "float32"],
+                    help="config grid_search/@precision: the grid search's products")
     ap.add_argument("--staged", type=int, default=None,
                     help="staged search with this window in grid steps (models that allow it); default: full grid search")
     ap.add_argument("--host-cache", default="auto", choices=["auto", "float32", "off"],
@@ -282,7 +285,7 @@ def main(argv=None):
         cfg = write_config(out_dir, stim, bold_paths, GEM_MODEL_NAMES[args.model], grid,
                            [int(g) for g in args.gpus.split(",")], args.batches, refine=not args.no_refine,
                            trust_region=args.trust_region, min_coverage=args.min_coverage, derivatives=args.derivatives,
-                           staged=args.staged, host_cache=args.host_cache, workers=args.workers)
+                           staged=args.staged, host_cache=args.host_cache, workers=args.workers, precision=args.precision)
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),

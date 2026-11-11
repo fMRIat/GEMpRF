@@ -21,7 +21,8 @@ import cupy as cp
 
 from gem.core import two_amplitudes
 from gem.core._xp import array_namespace
-from gem.fitting.grid_search import BLOCK_BYTES, PairPlan, batch_fetcher, dots, on_default_gpu, refine_bytes_per_vertex, two_amplitude_search
+from gem.fitting.grid_search import (BLOCK_BYTES, PairPlan, batch_fetcher, dots, on_default_gpu, refine_bytes_per_vertex,
+                                     search_precision, two_amplitude_search)
 from gem.fitting.hpc_grid_fit import GridFit
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
@@ -58,14 +59,12 @@ def per_parameter(terms, layout, zero):
 
 
 class _Batches:
-    """Precomputed signal batches as a signal source (``signals(cols)``, ``exact``)."""
+    """Precomputed signal batches as a signal source (``signals(cols)``); ``exact``, the float64 source: itself, or
+    ``exact`` if the batches are float32 (config grid_search/@precision)."""
 
-    def __init__(self, batches):
+    def __init__(self, batches, exact=None):
         self.signals, _ = batch_fetcher(batches)
-
-    @property
-    def exact(self):
-        return self
+        self.exact = self if batches[0].dtype == np.float64 else exact
 
 
 class TwoAmplitudeFit:
@@ -74,7 +73,8 @@ class TwoAmplitudeFit:
 
     def __init__(self, prf_space, prf_model, segments, S_batches, derivatives, O_gpu, stimulus, cfg, source=None):
         self.space, self.model, self.S, self.derivatives = prf_space, prf_model, S_batches, derivatives
-        self.source = _Batches(S_batches) if S_batches is not None else source
+        self.source = _Batches(S_batches, source) if S_batches is not None else source
+        self.signals_exact, self.precision = self.source.exact is self.source, search_precision(cfg)
         self.signal_models = [model for model, _ in segments]
         self.O, self.stimulus, self.cfg = O_gpu, stimulus, cfg
         self.num_signals = len(prf_space.multi_dim_points_cpu)
@@ -95,8 +95,20 @@ class TwoAmplitudeFit:
         width = max(1, BLOCK_BYTES // (8 * Y.shape[1]))
         if self._plan is None or self._plan[0] > width:               # a plan for wider blocks would exceed the budget
             self._plan = (width, PairPlan(*self.cols, self.r, width))
-        winners, best = two_amplitude_search(Y, self.source.signals, self._plan[1], self.model.second_sign)
+        winners, best = two_amplitude_search(Y, self.source.signals, self._plan[1], self.model.second_sign, dtype=self.precision)
+        if not (self.signals_exact and self.precision == np.float64):   # the fallback test compares with this score
+            best = self.winner_scores(Y, winners)
         return cp.asnumpy(winners), (None, best)
+
+    def _exact_r(self):
+        """r of every grid point if it is exact (from float64 precomputed signals), else None (formed where needed)."""
+        return self.r if self.S is not None and self.signals_exact else None
+
+    def winner_scores(self, Y, winners):
+        """Score (V,) at the grid points ``winners`` (V,), in float64."""
+        p_1, p_2, r = self._pair_terms_at(Y, cp.asarray(winners)[:, None], self.source.exact, self._exact_r())
+        e = two_amplitudes.score(p_1, p_2, r, second_sign=self.model.second_sign, xp=cp)[0][:, 0]
+        return cp.where(cp.isfinite(e), e, -cp.inf)
 
     def grid_points(self, winners):
         return self.space.multi_dim_points_cpu[winners]
@@ -138,8 +150,7 @@ class TwoAmplitudeFit:
     def neighbour_vectors(self, Y, state, columns):
         """[e, de/dtheta] (V, n, d + 1) at the grid points ``columns`` (V, n; -1 = no neighbour); [e] (V, n, 1)
         for a model without derivatives."""
-        p_1, p_2, r_at = self._pair_terms_at(Y, np.where(columns >= 0, columns, -1), self.source.exact,
-                                             self.r if self.S is not None else None)  # cached r: not exact
+        p_1, p_2, r_at = self._pair_terms_at(Y, np.where(columns >= 0, columns, -1), self.source.exact, self._exact_r())
         p = [p_1, p_2]
         if self.derivatives is None:
             e = two_amplitudes.score(p[0], p[1], r_at, second_sign=self.model.second_sign, xp=cp)[0]
