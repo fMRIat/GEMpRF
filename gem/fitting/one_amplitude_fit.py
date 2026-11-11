@@ -14,36 +14,6 @@ import cupy as cp
 from gem.analysis.prf_r2_variance_explain import R2
 from gem.fitting.grid_search import batch_fetcher, dots, one_amplitude_search, refine_bytes_per_vertex, search_precision
 from gem.fitting.hpc_grid_fit import GridFit
-from gem.signals.signal_synthesizer import SignalSynthesizer
-
-
-def model_signals_cpu(params, prf_model, stimulus, cfg):
-    """(V, T) unnormalized model signals of ``params`` on the host."""
-    batches = SignalSynthesizer.compute_signals_batches(prf_multi_dim_points_cpu=cp.asnumpy(params), points_indices_mask=None,
-                                                        prf_model=prf_model, stimulus=stimulus, derivative_wrt=None, cfg=cfg)
-    parts = []
-    for batch in batches:                                     # the batches can sit on different GPUs
-        with cp.cuda.Device(batch.device.id):
-            parts.append(cp.asnumpy(batch))
-    return np.concatenate(parts, axis=0)
-
-
-def concatenated_r2(runs, Y, params, model, cfg):
-    """R^2 (V,) of a concatenated block (``runs``, ``Y`` stacked): per run with its own amplitude, summed, 1 -
-    sum_r num_r / sum_r den_r (GEM's concatenated R^2, prf_r2_variance_explain's terms). NaN estimates give -1 and a
-    model signal that is zero in every run -2, as in an individual run; a run where it is zero (the pRF off that run's
-    stimulus) explains none of that run's data."""
-    num = den = 0.0
-    zero_everywhere = True
-    for Y_r, O, stimulus in zip(runs.split(Y), runs.Os, runs.stimuli):
-        S_cpu = model_signals_cpu(params, model, stimulus, cfg)
-        n, d = R2.get_r2_numerator_denominator_terms(Y_r, O, params, S_cpu)
-        zero = cp.asarray(np.all(S_cpu == 0, axis=1))
-        energy = cp.sum((O @ Y_r) ** 2, axis=0)
-        num, den = num + cp.where(zero, energy, n), den + cp.where(zero, energy, d)
-        zero_everywhere = zero_everywhere & zero
-    nan = cp.asarray(np.isnan(cp.asnumpy(params)).all(axis=1))
-    return cp.where(nan, -1.0, cp.where(zero_everywhere, -2.0, 1 - num / den))
 
 
 class OneAmplitudeFit:
@@ -107,8 +77,6 @@ class OneAmplitudeFit:
         return (~np.isnan(diff)) & (diff < 0)
 
     def r2(self, Y, params):
-        """R^2 (V, 1) of the final estimates; no extra outputs. A concatenated block: concatenated_r2."""
-        if len(self.runs) > 1:
-            return cp.asnumpy(concatenated_r2(self.runs, Y, params, self.model, self.cfg)).reshape(-1, 1), {}
-        S_cpu = model_signals_cpu(params, self.model, self.runs.stimuli[0], self.cfg)
-        return R2.get_r2_num_den_method_with_epsilon_as_yTs(Y, self.runs.Os[0], params, S_cpu).reshape(-1, 1), {}
+        """R^2 (V, 1) of the final estimates (a concatenated block: of the stacked fit); no extra outputs."""
+        S_cpu = self.runs.raw_signals_cpu(cp.asnumpy(params), self.model, self.cfg)
+        return R2.get_r2_num_den_method_with_epsilon_as_yTs(Y, self.runs.O, params, S_cpu).reshape(-1, 1), {}

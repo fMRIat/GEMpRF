@@ -70,6 +70,23 @@ def load_stimulus(kind, hires):
     return stim
 
 
+def run_stimulus(stim, reverse=False, frames=None):
+    """A run's stimulus: ``stim`` cut to its first ``frames`` frames (no hires) and/or played backwards."""
+    if frames:
+        if stim.n_down is not None:
+            raise SystemExit("--frames with --hires is not supported")
+        stim = dataclasses.replace(stim, frames=stim.frames[..., :frames])
+    if reverse:
+        stim = dataclasses.replace(stim, frames=stim.frames[..., ::-1])
+    return dataclasses.replace(stim, frames=np.ascontiguousarray(stim.frames))
+
+
+def manifest_stimulus(manifest):
+    """The stimulus a sim run (its manifest.json) was simulated with."""
+    return run_stimulus(load_stimulus(manifest["stimulus"], manifest["hires"]), manifest.get("reverse", False),
+                        manifest.get("frames"))
+
+
 def truth_sets(model, suite, grid, rng, stim_radius, stim=None):
     from .evaluate import interior_mask
 
@@ -234,6 +251,8 @@ def main(argv=None):
                     help="base of the noise seeds (default: --seed): the same truths with other noise")
     ap.add_argument("--reverse", action="store_true",
                     help="the stimulus played backwards in time: a second run of the same truths (concatenated runs)")
+    ap.add_argument("--frames", type=int, default=None,
+                    help="only the stimulus's first FRAMES frames (no --hires): a shorter run of the same truths")
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; the first is the default GPU")
     ap.add_argument("--batches", type=int, default=4)
     ap.add_argument("--no-refine", action="store_true", help="grid search only (convention check)")
@@ -262,13 +281,12 @@ def main(argv=None):
     if (args.model == "gaussian_1d") != (args.stimulus == "bar1d"):
         raise SystemExit(f"model {args.model} needs a {'1-D' if args.model == 'gaussian_1d' else '2-D'} stimulus")
     stim = load_stimulus(args.stimulus, args.hires)
-    if args.reverse:
-        stim = dataclasses.replace(stim, frames=np.ascontiguousarray(stim.frames[..., ::-1]))
     grid = sc.default_grid(args.model)
-    write_nifti(os.path.join(out_dir, STIMULUS_FILENAME), stim.frames[:, :, None, :], stim.TR)
     scan_tr = stim.TR * (args.hires if args.hires and args.hires > 1 else 1)
 
-    sets = truth_sets(args.model, args.suite, grid, rng, stim.radius, stim)
+    sets = truth_sets(args.model, args.suite, grid, rng, stim.radius, stim)    # drawn from the whole stimulus
+    stim = run_stimulus(stim, args.reverse, args.frames)
+    write_nifti(os.path.join(out_dir, STIMULUS_FILENAME), stim.frames[:, :, None, :], stim.TR)
     if args.only:
         sets = {k: v for k, v in sets.items() if k in args.only.split(",")}
     bold_paths, datasets = [], []
@@ -297,6 +315,7 @@ def main(argv=None):
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(dict(command=" ".join([sys.executable, "-m", "gem.tests.sim.fixtures"] + (argv or sys.argv[1:])),
                        model=args.model, suite=args.suite, stimulus=args.stimulus, hires=args.hires,
+                       reverse=args.reverse, frames=args.frames,
                        seed=args.seed, config=cfg, datasets=datasets), f, indent=2)
     print(f"wrote {len(datasets)} datasets to {out_dir}" + (f"; config: {cfg}" if cfg else " (no GEM config: model not fittable yet)"))
 

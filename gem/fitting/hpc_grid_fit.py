@@ -257,8 +257,7 @@ class GridFit:
         chunk_width) temporary it needed was 5.96 GB on a single-GPU 942k-point grid -- the same size
         as the error matrix it had to sit alongside.
 
-        ``out`` is (num_params, num_y_signals, num_neighbours) on the default device and is added to,
-        which is how the concatenated runs are summed.
+        ``out`` is (num_params, num_y_signals, num_neighbours) on the default device and is added to.
         """
         default_gpu_id = ggm.get_instance().default_gpu_id
         num_theta_params = len(dS_prime_dtheta_cm_gpu_batches_list)

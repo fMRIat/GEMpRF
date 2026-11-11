@@ -140,6 +140,7 @@ def instrument():
     from gem.fitting.hpc_grid_fit import GridFit
     from gem.fitting.hpc_refine_fit import RefineFit
     from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
+    from gem.signals.runs import Runs
     from gem.signals.signal_synthesizer import SignalSynthesizer
     from gem.utils.gem_gpu_manager import GemGpuManager as ggm
     from gem.utils.hpc_cupy_utils import HpcUtils
@@ -164,7 +165,7 @@ def instrument():
     wrap(grid_search, "dots", items=valid)
     wrap(grid_search.PairPlan, "__init__", "PairPlan")
     wrap(derivatives._OnDemand, "_synthesize", "_OnDemand._synthesize", items=ncols(1), sample=True)
-    wrap(one_amplitude_fit, "model_signals_cpu", items=ncols(0))
+    wrap(Runs, "raw_signals_cpu", "Runs.raw_signals_cpu", items=ncols(1))
     wrap(SignalSynthesizer, "compute_signals_batches", items=ncols(1, "prf_multi_dim_points_cpu"), sample=True)
     wrap(SignalSynthesizer, "orthonormalize_modelled_signals")
     wrap(HpcUtils, "release_pool_on_all_devices", sample=True)

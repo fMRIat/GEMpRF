@@ -208,7 +208,7 @@ def r2_consistency(truth, est, Y, out_dir):
 
     with open(os.path.join(out_dir, "manifest.json")) as f:
         manifest = json.load(f)
-    stim = fixtures.load_stimulus(manifest["stimulus"], manifest["hires"])
+    stim = fixtures.manifest_stimulus(manifest)
     model, n = str(truth["model"]), len(truth["params"])
     E = np.stack([est[f][:n] for f in ESTIMATE_FIELDS[model].values()], axis=1)
     Q = ref.dct_basis(stim.num_frames, 1)
@@ -283,12 +283,12 @@ def print_report(report):
             print(f"{name if sub == 'all' else '':52s} {sub:8s} {b['n']:4d} {b['within_half_step']:7.3f}  {cells}{tail}")
 
 
-def _compare_block(label, m, b, cnr, problems, two_sample=False):
+def _compare_block(label, m, b, cnr, problems, baseline_runs=0):
     n = m["n"]
     if not n or not b or not b.get("n"):
         return
     noise_free = not np.isfinite(cnr)
-    spread = np.sqrt(2.0) if two_sample else 1.0                    # SE of a difference of two estimates
+    spread = np.sqrt(1.0 + 1.0 / baseline_runs) if baseline_runs else 1.0   # SE of the difference to a mean of runs
     for p, v in m["params"].items():
         vb = b["params"][p]
         if noise_free:
@@ -303,22 +303,38 @@ def _compare_block(label, m, b, cnr, problems, two_sample=False):
         problems.append(f"{label}: within-half-step {w:.3f} < baseline {wb:.3f} (-tol {tol:.2g})")
 
 
-def compare(report, baseline, two_sample=False):
+def mean_report(reports):
+    """The average of several runs' reports over the same datasets: every number (RMSE, within half a step, ...) the
+    mean over the runs, everything else the first run's."""
+    def mean(values):
+        if isinstance(values[0], dict):
+            return {k: mean([v[k] for v in values]) for k in values[0] if all(k in v for v in values)}
+        if isinstance(values[0], (int, float, np.integer, np.floating)) and not isinstance(values[0], bool):
+            return float(np.mean(values))
+        return values[0]
+    return {name: mean([r[name] for r in reports]) for name in reports[0] if all(name in r for r in reports)}
+
+
+def compare(report, baseline, baseline_runs=0, fallbacks=True):
     """Return a list of regression messages (empty = no regression).
 
     Checks all truths and, where both sides have them, the interior and edge subsets separately. ``baseline``: a
-    frozen run (its errors taken as given), or with ``two_sample`` another run on other noise, both estimates (the
-    tolerance of noisy sets is then that of their difference, sqrt(2) times wider).
+    frozen run (its errors taken as given), or the mean (mean_report) of ``baseline_runs`` runs on other noise, both
+    estimates: the tolerance of noisy sets is then that of their difference, sqrt(1 + 1/baseline_runs) times wider.
+    ``fallbacks``: also compare the number of estimates reverted to the grid winner (only between data of one quality:
+    the cleaner the data, the more often the grid winner is already the best point -- noise-free on-grid: all).
     """
     problems = []
     for name, m in report.items():
         b = baseline.get(name)
         if b is None:
             continue
-        _compare_block(name, m, b, m["cnr"], problems, two_sample)
+        _compare_block(name, m, b, m["cnr"], problems, baseline_runs)
         for sub in ("interior", "edge"):
             if sub in m and sub in b:
-                _compare_block(f"{name} [{sub}]", m[sub], b[sub], m["cnr"], problems, two_sample)
+                _compare_block(f"{name} [{sub}]", m[sub], b[sub], m["cnr"], problems, baseline_runs)
+        if not fallbacks:
+            continue
         noise_free = not np.isfinite(m["cnr"])
         fb, fbb = m["fallback"]["total"], b["fallback"]["total"]
         if fb > fbb + 2.0 * np.sqrt(max(fbb, 1.0)) + (0 if noise_free else 1):
