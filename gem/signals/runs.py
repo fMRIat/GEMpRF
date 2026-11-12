@@ -41,13 +41,15 @@ class Runs:
 
     def raw_signals(self, points, model, cfg, outputs=(None,)):
         """Per output (as SignalSynthesizer.compute_signals_batches: None for the signal, k for its derivative w.r.t.
-        parameter k) the row-major (n, T) batches, one per GPU, of the runs' signals at ``points`` stacked in time."""
+        parameter k) the row-major (n, T) batches, one per GPU, of the runs' signals at ``points`` stacked in time.
+        ``model``: one, or a list -- the regressors of one model that share its Gaussians' drives (DN), synthesized in
+        one pass: then per (regressor, output), regressor by regressor."""
         per_run = [SignalSynthesizer.compute_signals_batches(points, None, model, stimulus, cfg=cfg, outputs=list(outputs))
                    for stimulus in self.stimuli]
         if len(per_run) == 1:
             return per_run[0]
         stacked = []
-        for k in range(len(outputs)):
+        for k in range(len(per_run[0])):
             batches = []
             for b in range(len(per_run[0][k])):
                 with cp.cuda.Device(per_run[0][k][b].device.id):
@@ -67,7 +69,11 @@ class Runs:
 
     def orthonormalized(self, points, model, cfg, outputs=(None,), release_inputs=False):
         """[S', dS'_1, ...]: per output (``outputs`` as raw_signals) the column-major (T, n) batches, one per GPU, of the
-        orthonormalized signals at ``points``. Derivatives need the signal: ``outputs`` then starts with None."""
-        S, *dS = self.raw_signals(points, model, cfg, outputs)
-        S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, S, dS, release_inputs=release_inputs)
-        return [S_prime] + list(dS_prime or [])
+        orthonormalized signals at ``points``. Derivatives need the signal: ``outputs`` then starts with None.
+        ``model`` a list (raw_signals): one such list per regressor."""
+        raw, n, done = self.raw_signals(points, model, cfg, outputs), len(outputs), []
+        for i in range(0, len(raw), n):
+            S, *dS = raw[i:i + n]
+            S_prime, dS_prime = SignalSynthesizer.orthonormalize_modelled_signals(self.O, S, dS, release_inputs=release_inputs)
+            done.append([S_prime] + list(dS_prime or []))
+        return done if isinstance(model, (list, tuple)) else done[0]

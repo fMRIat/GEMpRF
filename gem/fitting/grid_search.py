@@ -216,7 +216,9 @@ def batch_fetcher(batches):
 
     def fetch(cols):
         cols = np.asarray(cols)
-        if len(cols) and cols[-1] - cols[0] == len(cols) - 1:          # a range: slice each batch it crosses
+        # a range: slice each batch it crosses (every step checked: DoG's columns repeat and are not sorted, so the
+        # ends alone can look like a range)
+        if len(cols) and cols[-1] - cols[0] == len(cols) - 1 and np.all(np.diff(cols) == 1):
             lo, hi, parts = int(cols[0]), int(cols[-1]) + 1, []
             for k, b in enumerate(batches):
                 a, z = max(lo, starts[k]), min(hi, starts[k + 1])

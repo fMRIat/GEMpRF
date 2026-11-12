@@ -69,6 +69,9 @@ class PRFModel(metaclass=abc.ABCMeta):
     nonlinear_before_hrf = False
     #: Gaussians per point of a model that is nonlinear before the HRF (kernel_point_sets)
     num_kernel_sets = 1
+    #: True where the model's regressors (signal_models: the model on one grid, once per regressor) are built from the
+    #: same Gaussian drives at a grid point, so that one pass synthesizes all of them (DN)
+    shared_drives = False
 
     @classmethod
     def spatial_points(cls, cfg):

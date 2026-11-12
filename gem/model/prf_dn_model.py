@@ -48,6 +48,9 @@ class PRFDNModel(PRFGaussianModel):
     unbounded_columns = (0, 1, 2, 3)                   # log C: at most one step past the grid edge
     nonlinear_before_hrf = True
     num_kernel_sets = 2
+    # the drives are the cost of a signal (coimbra24, 2026-11-11: ~11 us per regressor on a GPU, ~10 of them the two
+    # Gaussians' curves and their products with the stimulus): both regressors of a grid point from one pair of drives
+    shared_drives = True
     #: per Gaussian (activation, normalization) the Gaussian-kernel derivative (x, y, sigma) behind each parameter
     du_kernel = ((0, 1, 2, None, None), (0, 1, None, 2, None))
 

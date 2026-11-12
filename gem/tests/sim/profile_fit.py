@@ -142,7 +142,6 @@ def instrument():
     from gem.run.run_gem_prf_analysis import GEMpRFAnalysis
     from gem.signals.runs import Runs
     from gem.signals.signal_synthesizer import SignalSynthesizer
-    from gem.utils.gem_gpu_manager import GemGpuManager as ggm
     from gem.utils.hpc_cupy_utils import HpcUtils
 
     gemm = lambda a, k: 2 * a[1].shape[0] * a[1].shape[1] * a[2].shape[1]           # noqa: E731  (cls, Y, S)
@@ -178,16 +177,10 @@ def instrument():
     wrap(cp, "nanargmax", "cp.nanargmax")
     wrap(cp, "argmax", "cp.argmax")
 
-    def cached_signals(self, cols):                    # HostCachedSignals.signals, in its three steps
-        cols = np.asarray(cols)
-        with PROF.section("HostCachedSignals.signals", items=len(cols), sample=True):
-            with PROF.section("host gather", items=len(cols) * self.host.shape[1] * self.host.itemsize):
-                rows = self.host[cols]
-            with cp.cuda.Device(ggm.get_instance().default_gpu_id):
-                device = cp.asarray(rows)
-                with PROF.section("cast + transpose"):
-                    return cp.ascontiguousarray(device.T, dtype=cp.float64)
-    derivatives.HostCachedSignals.signals = cached_signals
+    # the production gather as a whole (threads, two pinned buffers, asynchronous copies): replacing it by a timed copy
+    # of its steps measured a single-threaded gather and a pageable copy instead (until 2026-11-11)
+    wrap(derivatives.HostCachedSignals, "signals", "HostCachedSignals.signals", items=ncols(1), sample=True)
+    wrap(derivatives._PinnedGather, "columns", "pinned gather", items=ncols(2), sample=True)
     wrap_transfers()
 
 

@@ -5,6 +5,18 @@ from gem.model import prf_model
 from gem.signals.signal_synthesizer import SignalSynthesizer
 from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 
+#: |O y|^2 / |y|^2 below which a time series is constant but for rounding: nothing is left of it once its mean and
+#: drift are removed, so it has no R^2 (as an all-zero series). Measured (300 frames): a constant series keeps 2e-31
+#: of its energy, a float32 series that differs by one unit in the last place in a single frame 3e-17.
+FLAT_ENERGY = 1e-20
+
+
+def data_energy(Y, O):
+    """|O y|^2 (V,) of the time series Y (T, V); NaN where nothing is left (FLAT_ENERGY; all-zero and NaN series)."""
+    energy = cp.sum((O @ Y) ** 2, axis=0)
+    return cp.where(energy > FLAT_ENERGY * cp.sum(Y ** 2, axis=0), energy, cp.nan)
+
+
 class R2:
     @classmethod
     def get_r2_new_method_with_epsilon_as_Fx(cls, Y_signals_gpu, O_gpu, epsilon_results_cpu):    
@@ -72,7 +84,7 @@ class R2:
 
             # Compute final numerator and denominator
             num = yty - e - yt_RRt_y
-            den = ystarT_ystar
+            den = data_energy(Y_signals_gpu, O_gpu)                    # NaN (no R^2) for a constant series
 
             # Apply masks for nan/zero
             num = cp.where(nan_mask, 2.0, num)

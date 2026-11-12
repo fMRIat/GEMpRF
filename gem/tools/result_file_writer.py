@@ -13,6 +13,13 @@ class ResultFileWriter:
         base = os.path.splitext(filepath)[0]
         return os.path.exists(base + '.h5') or os.path.exists(base + '.json')
 
+    @staticmethod
+    def result_times(filepath):
+        """The modification time (ns) of the result's hdf5 and json form, None where there is none: differs once the
+        result has been written again."""
+        base = os.path.splitext(filepath)[0]
+        return tuple(os.stat(base + ext).st_mtime_ns if os.path.exists(base + ext) else None for ext in ('.h5', '.json'))
+
     @classmethod
     def write(cls, filepath, params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type, duration_sec,
               modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None):

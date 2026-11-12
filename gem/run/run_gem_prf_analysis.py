@@ -866,15 +866,17 @@ class GEMpRFAnalysis:
 
         Without the existing results (config overwrite "skip"); with several GPUs, one worker per GPU (gem.utils.workers)
         takes every n-th item by ``key(item)`` (a string) -- a worker returns its share, the parent the items the workers
-        left without a result (``result_of(item)``: its result file)."""
+        left without a result (``result_of(item)``: its result file) -- one written by the workers: with overwrite
+        "true" an earlier run's result is still there, and is not this run's."""
         if workers.worker():
             return workers.share(items, key=key)
         kept = cls._filter_existing_results(cfg, items, result_of, report)
         n = workers.count(cfg, len(kept))
         if n > 1:
             Logger.print_green_message(f"{len(kept)} inputs over {n} workers, one per GPU", print_file_name=False)
+            before = [ResultFileWriter.result_times(result_of(item)) for item in kept]
             report.worker_exit_codes = workers.run_workers(report.config_filepath, n, [key(item) for item in kept])
-            kept = [item for item in kept if not ResultFileWriter.result_exists(result_of(item))]
+            kept = [item for item, old in zip(kept, before) if ResultFileWriter.result_times(result_of(item)) == old]
             if not kept:
                 return None
             if all(code == workers.SINGLE for code in report.worker_exit_codes):

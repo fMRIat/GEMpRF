@@ -19,6 +19,7 @@ for the requested grid points only). The search's state is (None, winner score) 
 import numpy as np
 import cupy as cp
 
+from gem.analysis.prf_r2_variance_explain import data_energy
 from gem.core import two_amplitudes
 from gem.core._xp import array_namespace
 from gem.fitting.grid_search import (BLOCK_BYTES, PairPlan, batch_fetcher, dots, on_default_gpu, refine_bytes_per_vertex,
@@ -88,7 +89,10 @@ class TwoAmplitudeFit:
         if S_batches is not None or getattr(source, "host", None) is not None:
             with cp.cuda.Device(ggm.get_instance().default_gpu_id):
                 c1, c2 = self.cols
-                self.r = cp.concatenate([cp.sum(self.source.signals(c1[i:i + self.CHUNK]) * self.source.signals(c2[i:i + self.CHUNK]), axis=0)
+                # (float64 whatever the signals are: the search kernel reads r as double, and float32 batches sliced
+                # as a range -- DN's columns -- come back as float32)
+                self.r = cp.concatenate([cp.sum(self.source.signals(c1[i:i + self.CHUNK]) * self.source.signals(c2[i:i + self.CHUNK]),
+                                                axis=0, dtype=cp.float64)
                                          for i in range(0, len(c1), self.CHUNK)])
 
     def grid_search(self, Y):
@@ -124,7 +128,12 @@ class TwoAmplitudeFit:
         units, r_parts = [], []
 
         def fetch(u):                                                  # u: unique grid points, ascending over calls
-            S1, S2 = source.signals(self.cols[0][u]), source.signals(self.cols[1][u])
+            c1, c2 = self.cols[0][u], self.cols[1][u]
+            if self.model.shared_drives:                               # DN: asked for together, synthesized in one pass
+                S = source.signals(np.concatenate([c1, c2]))
+                S1, S2 = S[:, :len(u)], S[:, len(u):]
+            else:
+                S1, S2 = source.signals(c1), source.signals(c2)
             if r_all is None:
                 units.append(u)
                 r_parts.append(cp.sum(S1 * S2, axis=0))
@@ -191,7 +200,7 @@ class TwoAmplitudeFit:
                                   for k, points in self.model.regressor_points(params))
         e, b_1, b_2, _ = two_amplitudes.score(cp.sum(Y * s_1, 0), cp.sum(Y * s_2, 0), cp.sum(s_1 * s_2, 0),
                                               second_sign=self.model.second_sign, xp=cp)
-        energy = cp.sum((self.runs.O @ Y) ** 2, axis=0)
+        energy = data_energy(Y, self.runs.O)                          # NaN (no R^2) for a constant series
         return cp.asnumpy(e ** 2 / energy)[:, None], {self.model.amplitude_ratio_output: cp.asnumpy((b_2 / n_2) / (b_1 / n_1))}
 
     def score_at(self, Y, params):
