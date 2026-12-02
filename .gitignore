@@ -66,3 +66,9 @@ build/
 .claude
 gem/tests/temp_backup*
 gem/tests/temp/
+check_debug_h5.py
+check_sigma_signs.py
+check_sigma_too_far.py
+compare_benchmark.py
+compare_estimates.py
+diagnose_diffs.py

@@ -5,7 +5,7 @@
     "@Contact :   siddharth.mittal@meduniwien.ac.at",
     "@License :   (C)Copyright 2024 - 2025, Medical University of Vienna"
 -->
-<root version="0.2.1">
+<root version="0.3.0">
   <!-- Path information -->
   <path_to_append>.../</path_to_append>
   <refine_fitting enable="True" refinefit_on_gpu="True" trust_region_steps="1" derivatives="auto"/> <!-- Execute refine fitting on GPU if sufficient GPU memory is available. trust_region_steps: the refined fit moves at most this many grid steps per parameter from its grid point (longer steps are shortened along their direction); 0 = off. derivatives: "auto" (by model: none for css and dn, whose simulated recovery is as good or better without them; for the other models precomputed where they fit on the GPUs beside the signals, else host, else on_demand), "precomputed" (derivative signals of the whole grid at setup, on the GPUs), "host" (the same in host memory; on_demand if it does not fit), "on_demand" (per batch, only where the fine fit reads them) or "none" (the quadratic fitted to the neighbour scores alone) -->

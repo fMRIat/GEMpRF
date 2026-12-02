@@ -1,5 +1,97 @@
 # Changelog
 
+## 0.3.0
+
+**Stored estimates changed. Results from 0.2.x are not directly comparable.** Two new defaults move
+the Gaussian fit itself: the refine trust region and the grid cut by stimulus coverage (both below).
+Setting `trust_region_steps="0"` and `min_coverage="0"` restores the 0.2.x fit. Apart from these,
+the restructured grid search gives the same estimates as before up to float32 rounding, with the
+same grid fallbacks.
+
+Every config file needs `version="0.3.0"`. All new settings are optional; a 0.2.x config with only
+the version changed runs with the defaults listed here.
+
+### New pRF models
+
+`<pRF_model><model>` takes `2d_gaussian`, `1d_gaussian`, `dog`, `css`, `dn` and
+`elliptical_gaussian`. All of them go through one fit pipeline (a model registry). Each has its own
+grid settings in `<search_space>`, ignored by the other models:
+
+- `dog`: difference of Gaussians, a centre and a suppressive surround. Both amplitudes are solved
+  analytically. `default_surround_sigmas` (log-spaced; the grid keeps surround > centre). Where the
+  surround amplitude is 0, `sigma_surround` is written as NaN: it has no effect on the fit there.
+- `css`: compressive spatial summation (Kay 2013), fitted as x, y, size, log n. `default_exponents`;
+  `fixed_exponent` holds n at a value instead of fitting it.
+- `dn`: divisive normalization (Aqil 2021), x, y, sigma_a, sigma_n, log C. `default_normalization_gains`.
+- `elliptical_gaussian`: fitted in log-covariance coordinates (x, y, size, e1, e2). It has no periodic
+  or undefined angle and uses its own CUDA kernel. `default_ellipticities`.
+- `1d_gaussian`: mu and sigma on a one-row stimulus.
+
+`<staged_search enable="True">` (css, dn, elliptical_gaussian; off by default) runs the Gaussian grid
+search first and then searches the model's grid only within `window_steps` grid steps of each
+vertex's Gaussian winner. This is an approximation for grids too large to search in full: it equals
+the full search inside the stimulus and loses accuracy at the aperture edge, most for DN.
+
+### Fit changes (Gaussian included)
+
+- **Refine trust region** (`refine_fitting/@trust_region_steps`, default 1). The refined fit moves
+  at most this many grid steps per parameter from its grid point. A longer step is shortened along
+  its direction before the worse-error test, and steps outward from the grid edge are not limited.
+  On non-uniform axes the step is the local grid step. `0` = off (the 0.2.x behaviour).
+- **Grid cut by stimulus coverage** (`default_spatial_grid/@min_coverage`, default 0.1). Grid points
+  whose pRF lies less than this fraction on the stimulus are dropped. `0` keeps all of them (the
+  0.2.x grid).
+- **Fine fit derivatives** (`refine_fitting/@derivatives`, default `auto`). `auto` uses no
+  derivatives for css and dn: the quadratic is fitted to the neighbour scores alone, and simulated
+  recovery is as good or better without them (CSS errors beyond 2 SE: 0 vs 31). The other models use
+  derivatives: precomputed on the GPUs where they fit, else in host memory, else per batch. You can
+  also set `precomputed`, `host`, `on_demand` or `none` explicitly; that setting applies to every
+  model.
+
+### Output
+
+- New per-vertex `stimulus_coverage` column.
+- **Concatenated runs**: the per-run signals are stacked, with one shared amplitude across runs of
+  any length and stimulus, and R² is reported per run. This works for every model. The old
+  concatenation path is gone.
+
+### Speed and memory
+
+- **Grid search without the (vertices x grid) score matrix**: the best score per vertex is kept per
+  GEMM block. On coimbra24 sub-002, per input: DoG 246 -> 14 s, CSS 189 -> 20 s, elliptical
+  180 -> 74 s, DN ~9000 -> 447 s.
+- **Signal synthesis only at stimulated pixels** (56% of a 301x301 aperture on coimbra24). Nonlinear
+  models do the HRF convolution as one matrix product, and each GPU synthesizes in its own thread.
+  This took elliptical 74 -> 55 s and DN 447 -> 249 s per input. A further speedup for DN (values-only
+  fine fit) brought it to 66 s.
+- **Automatic placement**: signals are kept on the GPUs if they fit, else in host memory (read block
+  by block).
+- **`<grid_search precision="float32">`** (default float64): signals and GEMMs are float32, which
+  halves the memory and is 2x faster on a V100 and far faster on GeForce cards. Only the winner comes
+  from float32; its score, the fine fit and R² stay float64. In simulated recovery, 0 (Gaussian) and
+  1 (DoG) of 400 estimates moved. On noise-free data CSS misses the exact exponent, because signals
+  closer than float32 rounding are not told apart.
+- **`<gpu workers="auto">`** (default): individual runs with several GPUs and inputs run one worker
+  process per GPU, each over every n-th input. Host-memory stores are shared in /dev/shm. Killed runs
+  leave no store behind, and workers end with their parent. `workers="1"` keeps one process with its
+  signals spread over the GPUs. Measured on coimbra24 with 2 GPUs: the whole Gaussian dataset took
+  about 25 -> 13 min.
+- The parameter grid is built vectorized (CSS 21.7M points in 0.9 s instead of minutes).
+- The refine's neighbourhoods and quadratic are computed per batch for the winners only. The
+  M-inverse lookup tables are gone.
+
+### Fixed
+
+- Stimulus width and height were swapped in signal synthesis, which broke every non-square stimulus.
+- R² of a flat time series.
+- DN: float32 r, a range fetch, and stale worker results.
+
+### Tools
+
+- A pRF simulation harness with frozen baselines per model (`gem/tests/sim`).
+- `compare_results` / `compare_models`: compare result files or models vertex by vertex.
+- A profiling run (timing, transfers, allocations, GPU utilization) and a hardware ceiling bench.
+
 ## 0.2.0
 
 **Stored estimates changed. Results from 0.1.x are not directly comparable.** Expect differences up
