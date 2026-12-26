@@ -196,7 +196,8 @@ class HostCachedSignals:
         per step for one run; a concatenated block's columns are as many runs long, so its steps are as much shorter."""
         shape, chunk = (int(source.starts[-1]), source.runs.T), max(1, chunk // len(source.runs))
         host = host_store(f"signals{source.runs.name}_{shape[0]}x{shape[1]}", shape, dtypes,
-                          lambda h, *share: _fill(h, signals or source.signals, source.chunks(chunk), *share))
+                          lambda h, *share: _fill(h, signals or source.signals, source.chunks(chunk), *share),
+                          together=source.runs.shared)
         return None if host is None else cls(source, host)
 
     def signals(self, cols):
@@ -227,7 +228,8 @@ class HostCachedDerivatives:
         chunk = max(1, chunk // len(source.runs))
         shape = (max(model.num_dimensions for model, _ in source.segments), int(source.starts[-1]), source.runs.T)
         host = host_store(f"derivatives{source.runs.name}_" + "x".join(map(str, shape)), shape, (np.float64,),
-                          lambda h, *share: _fill(h, source.signals, source.chunks(chunk), *share))
+                          lambda h, *share: _fill(h, source.signals, source.chunks(chunk), *share),
+                          together=source.runs.shared)
         return None if host is None else cls(host)
 
     def signals(self, cols):

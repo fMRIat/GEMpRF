@@ -39,7 +39,7 @@ def _locked(path):
         yield
 
 
-def host_store(name, shape, dtypes, fill):
+def host_store(name, shape, dtypes, fill, together=True):
     """An array of ``shape`` in the first of ``dtypes`` that fits, filled by ``fill(array, share, count)`` (its
     ``share``-th of ``count`` equal shares); None if none fits.
 
@@ -49,11 +49,17 @@ def host_store(name, shape, dtypes, fill):
     and the last one puts it in place. A share whose worker has died (or died before it got there) is filled by one of
     the others, so none waits for ever. If it fits in one process's memory but not there (coimbra24 DN, 2026-11-10:
     123 GB in float32, /dev/shm 135 GB), every worker leaves its inputs to the parent, which runs them in one process:
-    without the store a worker would synthesize the signals for every batch, hours per input."""
+    without the store a worker would synthesize the signals for every batch, hours per input.
+
+    ``together`` False: the workers are at different signals (inputs with different stimuli), so none could wait for
+    the others' shares. Each then keeps its own in private memory, taking at most its part of MEMORY_SHARE."""
     shared = os.environ.get(workers.ENV_SHARED)
-    if not shared:
-        dtype = _fitting_dtype(shape, dtypes, MEMORY_SHARE * available_host_memory())
+    if not shared or not together:
+        memory = MEMORY_SHARE * available_host_memory()
+        dtype = _fitting_dtype(shape, dtypes, memory / (workers.worker() or (0, 1))[1])
         if dtype is None:
+            if shared and _fitting_dtype(shape, dtypes, memory) is not None:
+                workers.leave_to_parent(f"{name} fits in this host's memory once, not once per worker")
             return None
         array = np.empty(shape, dtype=dtype)
         fill(array, 0, 1)

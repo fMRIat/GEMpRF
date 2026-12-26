@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1
+
+Every config file needs `version="0.3.1"`; no other change to a 0.3.0 config is needed.
+
+### Stimulus per run
+
+BIDS inputs (individual and concatenated) look for their stimulus beside the data first, as prfprepare >= 9.0 writes
+it: the run's own `sub-X/ses-Y/stimuli/sub-X_ses-Y_task-T_run-R_apertures.nii.gz` (e.g. corrected for eye movements),
+then the analysis' `stimuli/task-T_apertures.nii.gz`, then the configured `<stimulus><directory>` as before. Inputs
+with the same stimulus share one fit; every further stimulus costs its own signal synthesis. Each fit's grid is cut by
+its own stimuli.
+
+Prfprepare outputs from before 9.0 need no change and give the same estimates, with one exception: concatenated runs
+whose blocks combine different tasks. Their grid was cut by the stimuli of all blocks together and is now cut by each
+block's own, so estimates can differ from 0.3.0 where `min_coverage` is above 0.
+
+- `metadata/input_files/stimulus_filepaths` in the results: the stimulus of each input file.
+- A `visual_field` that contradicts the `VisualFieldRadius` in the apertures' JSON (prfprepare's border for gaze
+  correction widens them) is refused.
+
 ## 0.3.0
 
 **Stored estimates changed. Results from 0.2.x are not directly comparable.** Two new defaults move

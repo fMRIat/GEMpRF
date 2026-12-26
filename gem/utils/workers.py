@@ -48,12 +48,19 @@ def count(cfg, inputs):
     return max(1, min(gpus if setting == "auto" else int(setting), inputs))
 
 
-def share(items, key):
-    """This worker's share of ``items``: every n-th of the inputs the parent handed out, by ``key(item)``."""
+def share(items, key, group=None):
+    """This worker's share of ``items``: every n-th of the inputs the parent handed out, by ``key(item)``. With
+    ``group(item)`` -- the items of a group share one fit -- the index-th of n equal pieces of the inputs in group
+    order, so that few groups are fitted by more than one worker."""
     index, n = worker()
     with open(os.path.join(os.environ[ENV_SHARED], INPUTS)) as f:
-        mine = set(json.load(f)[index::n])
-    return [item for item in items if key(item) in mine]
+        handed_out = json.load(f)
+    if group is None:
+        mine = set(handed_out[index::n])
+        return [item for item in items if key(item) in mine]
+    handed_out = set(handed_out)
+    items = sorted((item for item in items if key(item) in handed_out), key=group)
+    return items[index * len(items) // n:(index + 1) * len(items) // n]
 
 
 def _running(pid):

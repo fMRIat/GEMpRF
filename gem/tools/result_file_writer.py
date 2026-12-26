@@ -22,7 +22,7 @@ class ResultFileWriter:
 
     @classmethod
     def write(cls, filepath, params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type, duration_sec,
-              modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None):
+              modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None, stimulus_filepaths=None):
         """Write one analysis result in whichever format the config asked for.
 
         ``params_xy`` is (num_vertices, 3) -- Centerx0, Centery0, sigma -- and ``r2`` is (num_vertices,).
@@ -36,6 +36,8 @@ class ResultFileWriter:
         ``extra_params`` (optional) maps a dataset name to a (num_vertices,) host array written next to the
         standard fields in /parameters (e.g. ``stimulus_coverage``). HDF5 only; the JSON record shape is
         unchanged.
+
+        ``stimulus_filepaths`` (optional): the stimulus of each of ``input_filepaths``. HDF5 only.
         """
         fmt = (cfg.results or {}).get('output_format', 'hdf5')
         base = os.path.splitext(filepath)[0]
@@ -44,7 +46,8 @@ class ResultFileWriter:
         else:  # 'hdf5' or 'h5'
             cls.write_h5(base + '.h5', params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type,
                          duration_sec, modelpred=modelpred, grid_steps=grid_steps,
-                         grid_fallback_records=grid_fallback_records, extra_params=extra_params)
+                         grid_fallback_records=grid_fallback_records, extra_params=extra_params,
+                         stimulus_filepaths=stimulus_filepaths)
 
     @classmethod
     def build_estimate_records(cls, params_xy, r2, modelpred=None):
@@ -89,7 +92,7 @@ class ResultFileWriter:
 
     @classmethod
     def write_h5(cls, filepath, params_xy, r2, cfg, input_filepaths, stimulus_filepath, run_type, duration_sec,
-                 modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None):
+                 modelpred=None, grid_steps=None, grid_fallback_records=None, extra_params=None, stimulus_filepaths=None):
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
         # Straight from the fit's arrays. Column 2 is sigma; it is already a magnitude by the time it
@@ -173,6 +176,8 @@ class ResultFileWriter:
             fps = [str(p) for p in input_filepaths]
             ig.create_dataset('measured_data',    data=np.array(fps, dtype=str_dt))
             ig.create_dataset('stimulus_filepath', data=str(stimulus_filepath))
+            if stimulus_filepaths is not None:
+                ig.create_dataset('stimulus_filepaths', data=np.array([str(p) for p in stimulus_filepaths], dtype=str_dt))
 
             # --- metadata/run_info ---
             rg = f.create_group('metadata/run_info')

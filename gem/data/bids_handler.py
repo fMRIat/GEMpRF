@@ -158,7 +158,7 @@ class GemBidsHandler:
                                                     if ('all' in run_list or run_part in run_list):
                                                         if ('all' in hemi_list or hemi_part in hemi_list):
                                                             if (space_part is None or 'all' in space_list or space_part in space_list):
-                                                                stimulus_info = cls.get_stimulus_info(stimuli_dir_path, task_part)
+                                                                stimulus_info = cls.find_stimulus_info(func_path, filename_info_dict, stimuli_dir_path)
                                                                 # NOTE: Replaced "func_dir_root" with "func_path" to get the correct path
                                                                 matching_files_info.append(
                                                                     tuple((os.path.join(func_path, file), filename_info_dict, stimulus_info)))
@@ -170,6 +170,28 @@ class GemBidsHandler:
             Logger.print_red_message(f"Could not collect or print BIDS diagnostic tree: {e}", print_file_name=False)
 
         return matching_files_info
+
+    @classmethod
+    def find_stimulus_info(cls, func_path, bids_info, stimulus_dir):
+        """The stimulus of one BOLD file (in ``func_path``, its name's entities in ``bids_info``): the first there is of
+
+        1. sub-X/ses-Y/stimuli/sub-X_ses-Y_task-T_run-R_apertures.nii.gz, the run's own (e.g. corrected for its gaze),
+        2. analysis-XX/stimuli/task-T_apertures.nii.gz, the same for all subjects (1. and 2.: prfprepare >= 9.0),
+        3. the task's file in the configured directory (``stimulus_dir``: config stimulus/directory)."""
+        ses_path = os.path.dirname(func_path)
+        analysis_path = os.path.dirname(os.path.dirname(ses_path))
+        task = bids_info.get('task')
+        own = "_".join([f"{key}-{bids_info.get(key)}" for key in ('sub', 'ses', 'task', 'run')] + ["apertures.nii.gz"])
+        for directory, filename in ((os.path.join(ses_path, "stimuli"), own),
+                                    (os.path.join(analysis_path, "stimuli"), f"task-{task}_apertures.nii.gz")):
+            if os.path.isfile(os.path.join(directory, filename)):
+                return StimulusFileInfo(directory, filename, task)
+        try:
+            return cls.get_stimulus_info(stimulus_dir, task)
+        except (OSError, TypeError, IndexError):     # no such directory, none configured, no file of this task in it
+            raise FileNotFoundError(f"No stimulus for task {task}: neither {own} in {ses_path}/stimuli, nor "
+                                    f"task-{task}_apertures.nii.gz in {analysis_path}/stimuli, nor a file of this task in "
+                                    f"the configured stimulus directory ({stimulus_dir})") from None
 
     @classmethod
     def get_stimulus_info(cls, stimulus_dir, stimulus_name):

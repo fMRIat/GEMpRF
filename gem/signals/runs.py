@@ -17,10 +17,11 @@ from gem.utils.gem_gpu_manager import GemGpuManager as ggm
 
 
 class Runs:
-    def __init__(self, stimuli, Os, name=""):
+    def __init__(self, stimuli, Os, name="", shared=True):
         """``name``: tells the signal stores of different run combinations apart (gem.utils.host_store: shared by name
-        between the workers), e.g. the runs' task names; "" for an individual run."""
-        self.stimuli, self.Os, self.name = list(stimuli), list(Os), name
+        between the workers), e.g. the runs' task names; "" for an individual run. ``shared``: every worker builds the
+        signals of these runs, so that they can fill one store together; not so when the inputs differ in stimulus."""
+        self.stimuli, self.Os, self.name, self.shared = list(stimuli), list(Os), name, shared
         self.lengths = [int(O.shape[0]) for O in self.Os]
         self.bounds = np.cumsum([0] + self.lengths)
         self.T = int(self.bounds[-1])

@@ -8,6 +8,9 @@
 "@Desc    :   None",
         
 """
+import copy
+import gc
+import json
 import math
 import shutil
 import sys
@@ -131,6 +134,7 @@ class GEMpRFAnalysis:
         binarize_threshold = float(cfg.stimulus["binarization"].get("@threshold"))
         high_temporal_resolution_info = cfg.stimulus_high_temporal_resolution if cfg.stimulus_high_temporal_resolution['enable'] else None
 
+        cls.check_visual_field(cfg, stimulus_info)
         stimulus = Stimulus(os.path.join(stimulus_info.stimulus_dir, 
                                          stimulus_info.stimulus_filename), 
                                          size_in_degrees=float(cfg.stimulus["visual_field"]), 
@@ -138,7 +142,7 @@ class GEMpRFAnalysis:
                                          binarize=binarize, 
                                          binarize_threshold=binarize_threshold,
                                          high_temporal_resolution_info=high_temporal_resolution_info,
-                                         stimulus_task_name=stimulus_info.stimulus_task)
+                                         stimulus_task_name=stimulus_info.label)
 
         # get HRF curve
         hrf_curve = cls.get_hrf_curve(cfg, stimulus)
@@ -146,10 +150,24 @@ class GEMpRFAnalysis:
 
         stimulus.compute_resample_stimulus_data((stim_height, stim_width, stimulus.org_data.shape[2])) #stimulus.org_data.shape[2]
         stimulus.compute_hrf_convolved_stimulus_data(hrf_curve=hrf_curve)
-        GemWriteToFile.get_instance().write_array_to_h5(stimulus.resampled_data, variable_path=[f'stimulus', f'{stimulus_info.stimulus_task}', 'resampled_data'], append_to_existing_variable=False)
-        GemWriteToFile.get_instance().write_array_to_h5(stimulus.stimulus_data_cpu, variable_path=[f'stimulus', f'{stimulus_info.stimulus_task}', 'stimulus_data_hrf_convolved'], append_to_existing_variable=False)
+        GemWriteToFile.get_instance().write_array_to_h5(stimulus.resampled_data, variable_path=[f'stimulus', f'{stimulus_info.label}', 'resampled_data'], append_to_existing_variable=False)
+        GemWriteToFile.get_instance().write_array_to_h5(stimulus.stimulus_data_cpu, variable_path=[f'stimulus', f'{stimulus_info.label}', 'stimulus_data_hrf_convolved'], append_to_existing_variable=False)
 
         return stimulus
+
+    @classmethod
+    def check_visual_field(cls, cfg, stimulus_info):
+        """Refuse a stimulus/visual_field that contradicts the radius prfprepare noted beside the apertures (it widens
+        them by a border when it corrects for gaze): every position and size would be off by that factor."""
+        sidecar = stimulus_info.filepath.split(".nii")[0] + ".json"
+        if not os.path.isfile(sidecar):
+            return
+        with open(sidecar) as f:
+            radius = json.load(f).get("VisualFieldRadius")
+        configured = float(cfg.stimulus["visual_field"])
+        if radius is not None and abs(configured - radius) > 0.01 * radius:
+            raise ValueError(f"stimulus/visual_field is {configured:g} in the config, but {stimulus_info.filepath} reaches "
+                             f"{radius:g} deg from the centre (VisualFieldRadius in {os.path.basename(sidecar)})")
         
     @classmethod    
     def compute_orthonormalized_signals(cls, runs, prf_space : PRFSpace, prf_model : PRFModel, cfg, derivatives=True):
@@ -191,15 +209,18 @@ class GEMpRFAnalysis:
 
     @classmethod
     def get_single_run_data_files_info(cls, cfg):
+        """(BOLD files, their result files, their stimuli: StimulusFileInfo)"""
         # List of input measured data filepaths
         measured_data_list = None
         if cfg.bids['@enable'] == "True":
             measured_data_info_list = GemBidsHandler.get_input_filepaths(bids_config=cfg.bids, stimuli_dir_path= cfg.stimulus['directory'])
-            measured_data_list = (lambda x: np.array(x)[:, 0] if x else np.array([]))(measured_data_info_list)  # extract only filepaths from the list of tuples
+            measured_data_list = [info[0] for info in measured_data_info_list]  # extract only filepaths from the list of tuples
+            stimuli_info = [info[2] for info in measured_data_info_list]
         else:
             measured_data_list = cfg.fixed_paths['measured_data_filepath']['filepath']
             if isinstance(measured_data_list, str):
                 measured_data_list = [measured_data_list] # Ensure it is always an array
+            stimuli_info = [GemBidsHandler.get_non_bids_stimulus_info(cfg)] * len(measured_data_list)
             
         # List of result filepaths
         result_filepaths_list = []
@@ -218,7 +239,7 @@ class GEMpRFAnalysis:
             # append to list
             result_filepaths_list.append(result_file)
         
-        return measured_data_list, result_filepaths_list
+        return measured_data_list, result_filepaths_list, stimuli_info
 
     @classmethod
     def get_concatenated_runs_data_files_info(cls, cfg):
@@ -861,15 +882,15 @@ class GEMpRFAnalysis:
         return kept
 
     @classmethod
-    def _inputs_to_do(cls, cfg, report, items, key, result_of):
+    def _inputs_to_do(cls, cfg, report, items, key, result_of, group=None):
         """The items (individual inputs or concatenated blocks) this process analyses; None if the workers did them.
 
         Without the existing results (config overwrite "skip"); with several GPUs, one worker per GPU (gem.utils.workers)
         takes every n-th item by ``key(item)`` (a string) -- a worker returns its share, the parent the items the workers
         left without a result (``result_of(item)``: its result file) -- one written by the workers: with overwrite
-        "true" an earlier run's result is still there, and is not this run's."""
+        "true" an earlier run's result is still there, and is not this run's. ``group``: see workers.share."""
         if workers.worker():
-            return workers.share(items, key=key)
+            return workers.share(items, key=key, group=group)
         kept = cls._filter_existing_results(cfg, items, result_of, report)
         n = workers.count(cfg, len(kept))
         if n > 1:
@@ -902,7 +923,7 @@ class GEMpRFAnalysis:
 
     @classmethod
     def _analyse(cls, cfg, prf_model, prf_space, fit, runs, filepaths, result_filepath, run_type, stimulus_filepath,
-                 report, label):
+                 stimulus_filepaths, report, label):
         """One input -- an individual run's file, or a concatenated block's files (one per run of ``runs``) -- fitted,
         written to ``result_filepath`` and entered in the run report under ``label``."""
         start_time = time.time()
@@ -929,6 +950,7 @@ class GEMpRFAnalysis:
                 cfg=cfg,
                 input_filepaths=list(filepaths),
                 stimulus_filepath=stimulus_filepath,
+                stimulus_filepaths=stimulus_filepaths,
                 run_type=run_type,
                 duration_sec=time.time() - start_time,
                 grid_steps=prf_model.output_grid_steps(prf_space.get_grid_steps()),
@@ -960,88 +982,106 @@ class GEMpRFAnalysis:
         frames = stimulus.NumFrames if not stimulus.HighTemporalResolutionEnabled else stimulus.NumFramesDownsampled
         return OrthoMatrix(nDCT=cfg.nDCT, num_frame_stimulus=frames).get_orthogonalization_matrix()
 
+    @staticmethod
+    def _stimuli_of(item):
+        """The stimulus files of an input (see _fit_inputs), one per BOLD file: inputs with the same share a fit."""
+        return tuple(info.filepath for info in item[1])
+
+    @classmethod
+    def _recorded_stimulus(cls, infos):
+        """The stimulus path a result names: an individual run's file; for a concatenated block its stimuli's directory,
+        or the one above them all (the files themselves: metadata/input_files/stimulus_filepaths)."""
+        if len(infos) == 1:
+            return infos[0].filepath
+        directories = list(dict.fromkeys(info.stimulus_dir for info in infos))
+        return directories[0] if len(directories) == 1 else os.path.commonpath([os.path.abspath(d) for d in directories])
+
+    @classmethod
+    def _log_stimuli(cls, cfg, all_infos):
+        """Say which stimuli are used, and if the configured directory's are not."""
+        files = [info.filepath for infos in all_infos for info in infos]
+        unique = list(dict.fromkeys(files))
+        for path in unique[:10]:
+            Logger.print_green_message(f"Stimulus: {path} ({files.count(path)} run files)", print_file_name=False)
+        if len(unique) > 10:
+            Logger.print_green_message(f"... and {len(unique) - 10} more stimuli", print_file_name=False)
+        configured = (cfg.stimulus or {}).get("directory")
+        if cfg.bids['@enable'] == "True" and configured and os.path.isdir(configured):
+            elsewhere = [p for p in unique if os.path.realpath(os.path.dirname(p)) != os.path.realpath(configured)]
+            if elsewhere:
+                Logger.print_yellow_message(f"{len(elsewhere)} of {len(unique)} stimuli come from prfprepare's output beside "
+                                            f"the data, not from the configured directory {configured}", print_file_name=False)
+
+    @classmethod
+    def _fit_inputs(cls, cfg, prf_model, prf_space, report, inputs, run_type, several):
+        """Fit ``inputs``, each (BOLD files, their stimuli, result file): those with the same stimuli with one fit, built
+        once. ``several``: the run's inputs differ in stimulus. The grid is cut by the stimuli of each fit alone, so
+        that a result does not depend on the other inputs of its run."""
+        loaded, fit, fit_stimuli, runs, space = {}, None, None, None, None
+        stimulus_sec = signals_sec = 0.0
+        for i, item in enumerate(sorted(inputs, key=cls._stimuli_of), start=1):
+            filepaths, infos, result_filepath = item
+            if cls._stimuli_of(item) != fit_stimuli:
+                fit = runs = space = stimuli = Os = stimulus = None   # the previous fit's signals released first
+                gc.collect()            # DN's and DoG's fits are in reference cycles: they would keep the GPU memory
+                gpu_utils.release_pool_on_all_devices()
+                fit_stimuli, t0 = cls._stimuli_of(item), time.time()
+                loaded = {path: value for path, value in loaded.items() if path in fit_stimuli}
+                for info in infos:
+                    if info.filepath not in loaded:
+                        stimulus = cls.load_stimulus(cfg, info)
+                        loaded[info.filepath] = stimulus, cls._orthogonalization_matrix(cfg, stimulus)
+                stimulus_sec += time.time() - t0
+                report.set_setup_timing(stimulus_sec=stimulus_sec)
+                space = copy.copy(prf_space) if several else prf_space    # cut below: the next stimuli need it whole
+                cls.cut_low_coverage_grid_points(cfg, space, prf_model, [stimulus for stimulus, _ in loaded.values()])
+                stimuli, Os = zip(*(loaded[path] for path in fit_stimuli))
+                name = "-" + "-".join(info.label for info in infos) if len(infos) > 1 else ""
+                runs = Runs(stimuli, Os, name=name, shared=not several)
+                if len(infos) == 1:
+                    GemWriteToFile.get_instance().write_array_to_h5(Os[0], variable_path=['model', 'orthogonalization_matrix'], append_to_existing_variable=False)
+
+                t0 = time.time()
+                fit = cls.build_fit(cfg, runs, space, prf_model)
+                signals_sec += time.time() - t0
+                report.set_setup_timing(model_signals_sec=signals_sec)
+                # Synthesis reserves far more pool than the fit keeps (a 15k model-curve chunk is 10.1 GiB at
+                # 301x301). Give those blocks back now, or the pool holds ~98% of the card in fragments and
+                # the first error matrix fails to allocate while free memory still reads in the tens of GB.
+                gpu_utils.release_pool_on_all_devices()
+                Logger.print_green_message("model signals computed...", print_file_name=False)
+                cls._log_grid_steps(space, prf_model, cfg)
+            Logger.print_green_message(f"Processing {run_type} input ({i}/{len(inputs)}): " + ", ".join(filepaths), print_file_name=False)
+            cls._analyse(cfg, prf_model, space, fit, runs, filepaths, result_filepath, run_type, cls._recorded_stimulus(infos),
+                         fit_stimuli, report, label=result_filepath if run_type == 'concatenated' else filepaths[0])
+        print("All files processed...")
+
+    @classmethod
+    def _fit_all(cls, cfg, prf_model, prf_space, report, inputs, run_type, key):
+        """Fit those of ``inputs`` (see _fit_inputs) that are this process's to do."""
+        several = len(set(map(cls._stimuli_of, inputs))) > 1
+        todo = cls._inputs_to_do(cfg, report, inputs, key=key, result_of=lambda item: item[2],
+                                 group=cls._stimuli_of if several else None)
+        if not cls._anything_to_do(report, todo):
+            return
+        GemWriteToFile.get_instance().write_array_to_h5(np.array([path for item in todo for path in item[0]]), variable_path=['input_data', 'measured_data_list'], append_to_existing_variable=False)
+        cls._log_stimuli(cfg, [item[1] for item in todo])
+        cls._fit_inputs(cfg, prf_model, prf_space, report, todo, run_type, several)
+
     @classmethod
     def concatenated_run(cls, cfg, prf_model, prf_space, report):
         """Concatenated blocks (config BIDS/@run_type="concatenated"): a block's runs -- each with its own stimulus and
         orthogonalization matrix -- fitted together, their signals and data stacked in time (gem.signals.runs), with the
-        same fits, searches, signal stores and workers as individual runs. Blocks of the same tasks share one fit."""
-        blocks = cls._inputs_to_do(cfg, report, cls.get_concatenated_runs_data_files_info(cfg),
-                                   key=lambda block: block.concatenation_result_filepath,
-                                   result_of=lambda block: block.concatenation_result_filepath)
-        if not cls._anything_to_do(report, blocks):
-            return
-
-        def tasks_of(block):
-            return tuple(item.get("task") for item in block.input_data_info_to_be_concatenated)
-
-        # every task's stimulus first: the grid cut counts a pixel if any of the runs stimulates it
-        stimuli = {}
-        for block in blocks:
-            for info in block.all_stimuli_info:
-                if info.stimulus_task not in stimuli:
-                    stimuli[info.stimulus_task] = cls.load_stimulus(cfg, info)
-        cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, list(stimuli.values()))
-        Os = {task: cls._orthogonalization_matrix(cfg, stimulus) for task, stimulus in stimuli.items()}
-        cls._log_grid_steps(prf_space, prf_model, cfg)
-
-        blocks = sorted(blocks, key=tasks_of)            # one fit per combination of tasks, built once
-        fit, fit_tasks, runs = None, None, None
-        stimulus_filepath = cfg.stimulus.get('directory', cfg.stimulus.get('filepath', ''))
-        for i, block in enumerate(blocks, start=1):
-            if tasks_of(block) != fit_tasks:
-                fit, fit_tasks = None, tasks_of(block)      # the previous fit's signals released first
-                gpu_utils.release_pool_on_all_devices()
-                runs = Runs([stimuli[t] for t in fit_tasks], [Os[t] for t in fit_tasks], name="-" + "-".join(fit_tasks))
-                t0 = time.time()
-                fit = cls.build_fit(cfg, runs, prf_space, prf_model)
-                report.set_setup_timing(model_signals_sec=time.time() - t0)
-                gpu_utils.release_pool_on_all_devices()
-            Logger.print_green_message(f"Processing concatenated block ({i}/{len(blocks)}): "
-                                       + ", ".join(block.filepaths_to_be_concatenated), print_file_name=False)
-            cls._analyse(cfg, prf_model, prf_space, fit, runs, block.filepaths_to_be_concatenated,
-                         block.concatenation_result_filepath, 'concatenated', stimulus_filepath, report,
-                         label=block.concatenation_result_filepath)
-        print("All files processed...")
+        same fits, searches, signal stores and workers as individual runs. Blocks of the same stimuli share one fit."""
+        inputs = [(block.filepaths_to_be_concatenated, block.all_stimuli_info, block.concatenation_result_filepath)
+                  for block in cls.get_concatenated_runs_data_files_info(cfg)]
+        cls._fit_all(cfg, prf_model, prf_space, report, inputs, 'concatenated', key=lambda item: item[2])
 
     @classmethod
     def individual_run(cls, cfg, prf_model, prf_space, report):
-        measured_data_list, result_filepaths_list = cls.get_single_run_data_files_info(cfg)
-        pairs = cls._inputs_to_do(cfg, report, list(zip(measured_data_list, result_filepaths_list)),
-                                  key=lambda pair: str(pair[0]), result_of=lambda pair: pair[1])
-        if not cls._anything_to_do(report, pairs):
-            return
-        GemWriteToFile.get_instance().write_array_to_h5(np.array([pair[0] for pair in pairs]), variable_path=['input_data', 'measured_data_list'], append_to_existing_variable=False)
-
-        # stimulus
-        _t_stimulus = time.time()
-        if cfg.bids['@enable'] == "True":
-            stimulus_info = GemBidsHandler.get_stimulus_info(stimulus_dir = cfg.stimulus['directory'], stimulus_name = cfg.bids['individual']['task'])
-        else:
-            stimulus_info = GemBidsHandler.get_non_bids_stimulus_info(cfg)
-        stimulus = GEMpRFAnalysis.load_stimulus(cfg, stimulus_info)
-        report.set_setup_timing(stimulus_sec=time.time() - _t_stimulus)
-        cls.cut_low_coverage_grid_points(cfg, prf_space, prf_model, stimulus)
-        O_gpu = cls._orthogonalization_matrix(cfg, stimulus)
-        GemWriteToFile.get_instance().write_array_to_h5(O_gpu, variable_path=['model', 'orthogonalization_matrix'], append_to_existing_variable=False)
-        runs = Runs.single(stimulus, O_gpu)
-
-        # model signals
-        _t_model_signals = time.time()
-        fit = cls.build_fit(cfg, runs, prf_space, prf_model)
-        report.set_setup_timing(model_signals_sec=time.time() - _t_model_signals)
-        # Synthesis reserves far more pool than the fit keeps (a 15k model-curve chunk is 10.1 GiB at
-        # 301x301). Give those blocks back now, or the pool holds ~98% of the card in fragments and
-        # the first error matrix fails to allocate while free memory still reads in the tens of GB.
-        gpu_utils.release_pool_on_all_devices()
-        Logger.print_green_message("model signals computed...", print_file_name=False)
-        cls._log_grid_steps(prf_space, prf_model, cfg)
-
-        stimulus_filepath = os.path.join(stimulus_info.stimulus_dir, stimulus_info.stimulus_filename)
-        for i, (measured_data_filepath, result_filepath) in enumerate(pairs, start=1):
-            Logger.print_green_message(f"Processing file ({i}/{len(pairs)}): {measured_data_filepath}", print_file_name=False)
-            cls._analyse(cfg, prf_model, prf_space, fit, runs, [measured_data_filepath], result_filepath, 'individual',
-                         stimulus_filepath, report, label=measured_data_filepath)
-        print ("All files processed...")
+        """Every BOLD file on its own; files of the same stimulus share one fit."""
+        inputs = [([str(data)], [info], result) for data, result, info in zip(*cls.get_single_run_data_files_info(cfg))]
+        cls._fit_all(cfg, prf_model, prf_space, report, inputs, 'individual', key=lambda item: item[0][0])
 
     @classmethod
     def run(cls, cfg, prf_model, prf_space, report):
